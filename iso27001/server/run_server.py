@@ -6,7 +6,7 @@
     python run_server.py --set-password        # change the administrator password
     python run_server.py --rotate-token        # issue a new client enrollment token
 
-Requires Python 3.9 or later; no third-party packages.
+Requires Python 3.10 or later; no third-party packages.
 """
 
 from __future__ import annotations

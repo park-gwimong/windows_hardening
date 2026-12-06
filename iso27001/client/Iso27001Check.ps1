@@ -91,7 +91,9 @@ If ($Silent) {
     $Outcome = Submit-IsoPayload -Payload $Run.Payload -Config $script:Config
     Write-Output ("grade={0} score={1} pass={2} fail={3} unknown={4} send={5}" -f $Run.Score.Grade, $Run.Score.Score,
         $Run.Score.Pass, $Run.Score.Fail, $Run.Score.Unknown, $Outcome.Code)
-    If ($Outcome.Ok) { Exit 0 } Else { Exit 2 }
+    If ($Outcome.Ok) { Exit 0 }
+    If ($Outcome.Message) { Write-Output ('send error: ' + [String]$Outcome.Message) }
+    Exit 2
 }
 
 # ------------------------------------------------------------------------------------------

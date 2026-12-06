@@ -274,8 +274,8 @@ class Handler(BaseHTTPRequestHandler):
             path = unquote(url.path)
             query = {name: values[0] for name, values in parse_qs(url.query).items()}
             self._dispatch(method, path, query)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, TimeoutError) as error:
+            LOG.info("%s connection ended early for %s %s: %r", self.client_address[0], method, self.path.split("?")[0], error)
         except Exception:
             LOG.exception("unhandled error for %s %s", method, self.path.split("?")[0])
             try:
