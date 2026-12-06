@@ -203,6 +203,52 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(csv_cell(None), "")
 
 
+class DemoTests(unittest.TestCase):
+    def test_demo_mode_fills_a_throwaway_server(self):
+        from isoserver import views
+        from isoserver.sample import load_demo, sample_documents
+        documents = sample_documents(CATALOG_PATH, 12)
+        again = sample_documents(CATALOG_PATH, 12)
+        self.assertEqual([d["results"] for d in documents], [d["results"] for d in again])  # same seed, same PCs
+        self.assertEqual([d["submissionId"] for d in documents], [d["submissionId"] for d in again])
+        for document in documents:
+            validate_payload(document)  # sample data must be acceptable to the real collection path
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = Path(directory)
+            config, password = config_module.load_or_create(data_dir)
+            app = Application(config, Database(data_dir / "results.sqlite3"), CATALOG, catalog_path=CATALOG_PATH,
+                              client_dir=CLIENT_DIR, demo=True)
+            self.assertEqual(load_demo(app, 12), 12)
+            overview = build_overview(app.database, CATALOG)
+            self.assertEqual(overview["device_count"], 12)
+            self.assertEqual(overview["stale_count"], 1)
+            self.assertEqual(sum(overview["grade_counts"].values()), 12)
+            self.assertTrue(all(overview["grade_counts"][grade] for grade in ("good", "risk")), overview["grade_counts"])
+            self.assertGreater(len(app.database.device_history("sample-27001-000")), 1)
+            server = create_server(app, "127.0.0.1", 0)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                base = "http://127.0.0.1:%d" % server.server_address[1]
+                opener = urllib.request.build_opener(NoRedirect)
+                try:
+                    opener.open(urllib.request.Request(base + "/login", data=f"user=admin&password={password}".encode()))
+                except urllib.error.HTTPError as error:
+                    cookie = error.headers["Set-Cookie"].split(";")[0]
+                for path in ("/", "/inventory", "/report", "/login"):
+                    request = urllib.request.Request(base + path, headers={"Cookie": cookie})
+                    text = urllib.request.urlopen(request, timeout=10).read().decode("utf-8")
+                    self.assertEqual(text.count(views.DEMO_NOTICE), 1, path)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_normal_mode_has_no_demo_notice(self):
+        from isoserver import views
+        with tempfile.TemporaryDirectory() as directory:
+            overview = build_overview(Database(Path(directory) / "empty.sqlite3"), CATALOG)
+            self.assertNotIn("demo-notice", views.dashboard_page(overview, ""))
+
+
 class PasswordTests(unittest.TestCase):
     def test_hash_roundtrip(self):
         stored = config_module.hash_password("correct horse")

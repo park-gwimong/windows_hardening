@@ -13,6 +13,9 @@ STATUS_LABEL = {"pass": "양호", "fail": "조치 필요", "unknown": "확인 �
 SEVERITY_LABEL = {"high": "높음", "medium": "보통", "low": "낮음"}
 TYPE_LABEL = {"auto": "자동 점검", "question": "본인 응답"}
 
+DEMO_NOTICE = ('<p class="demo-notice"><strong>샘플 데이터 모드</strong> 화면에 보이는 PC·사용자·결과는 모두 '
+               '임의로 만든 예시이며, 서버를 끄면 사라집니다.</p>')
+
 NAV = (("/", "대시보드"), ("/devices", "PC 목록"), ("/inventory", "자산 목록"), ("/checks", "점검 항목"),
        ("/report", "보고서"), ("/setup", "배포"))
 

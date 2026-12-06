@@ -57,6 +57,8 @@ pre { margin: 8px 0 0; padding: 12px; overflow-x: auto; background: var(--paper)
 }
 .card.narrow { max-width: 400px; margin: 48px auto; }
 
+.demo-notice { margin: 0 0 16px; padding: 10px 14px; color: #5b3d00; background: #fcefd9; border: 1px solid #f0d19a; border-radius: 8px; }
+.demo-notice strong { margin-right: 8px; }
 .muted { color: var(--muted); font-size: 13.5px; }
 .evidence { margin-top: 4px; color: var(--none); word-break: break-all; }
 .error { padding: 10px 12px; color: var(--risk); background: #fdecea; border-radius: 6px; }

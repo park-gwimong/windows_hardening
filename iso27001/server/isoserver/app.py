@@ -110,7 +110,7 @@ class LoginThrottle:
 
 class Application:
     def __init__(self, config: Config, database: Database, catalog: Catalog, *, catalog_path: Path,
-                 client_dir: Path, public_url: str = "", tls: bool = False):
+                 client_dir: Path, public_url: str = "", tls: bool = False, demo: bool = False):
         self.config = config
         self.database = database
         self.catalog = catalog
@@ -118,6 +118,7 @@ class Application:
         self.client_dir = Path(client_dir)
         self.public_url = public_url.rstrip("/")
         self.tls = tls
+        self.demo = demo  # pages carry a notice that the data is invented
         self.sessions = Sessions()
         self.throttle = LoginThrottle()
         self.static_dir = Path(__file__).parent / "static"
@@ -126,14 +127,17 @@ class Application:
     def secure_cookies(self) -> bool:
         return self.tls or self.public_url.startswith("https://")
 
-    def accept_submission(self, payload) -> tuple[bool, dict]:
-        """Validate, score and store one client document. Returns (created, summary)."""
+    def accept_submission(self, payload, received_at: datetime | None = None) -> tuple[bool, dict]:
+        """Validate, score and store one client document. Returns (created, summary).
+
+        received_at is only set by demo mode, to place sample results in the past.
+        """
         record = validate_payload(payload)
         results = record.pop("results")
         record["inventory_json"] = json.dumps(record.pop("inventory"), ensure_ascii=False)
         summary = score_results(results, self.catalog)
         record.update(summary)
-        record["received_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        record["received_at"] = (received_at or datetime.now(timezone.utc)).isoformat(timespec="seconds")
         created = self.database.add_submission(record, results)
         return created, summary
 
@@ -197,6 +201,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _html(self, page: str, status: int = 200, headers: dict | None = None) -> None:
+        if self.app.demo:
+            page = page.replace("<main>", "<main>" + views.DEMO_NOTICE, 1)
         self._send(status, page.encode("utf-8"), "text/html; charset=utf-8", headers)
 
     def _json(self, status: int, document: dict, headers: dict | None = None) -> None:
