@@ -10,6 +10,10 @@
 
 처음에는 Windows 10용 간단한 보안 강화 체크리스트를 작성하는 프로젝트였지만, _HardeningKitty_ 개발과 함께 널리 알려진 다양한 프레임워크와 벤치마크를 기준으로 점검하는 데 초점을 맞추게 되었습니다. 현재 여러 CIS 벤치마크와 Microsoft 보안 기준을 지원합니다. _HailMary_ 모드를 통해 보안 강화 체크리스트의 설정을 Windows 시스템에 적용할 수도 있습니다.
 
+## ISO 27001 기초 점검 (직원 PC용)
+
+IT에 익숙하지 않은 직원이 더블클릭으로 실행하는 점검 프로그램과, 결과를 모아 ISO 27001 통제별로 보고하는 서버가 [`iso27001/`](iso27001/README.md)에 있습니다. 아래의 HardeningKitty 상세 점검과는 독립적으로 동작합니다.
+
 ## HardeningKitty
 
 _HardeningKitty_는 [Michael Schneider의 Windows 보안 강화 프로젝트](https://github.com/0x6d69636b/windows_hardening)에서 시작되었습니다. 이 포크는 업스트림 Git의 원본 **0.9.5** 모듈을 유지하면서, 로컬에서 읽기 전용으로 실행하는 **설명 포함 HTML 보고서 기반 통합 보안 점검**을 추가합니다.

@@ -1,0 +1,103 @@
+name: ISO 27001 basic check
+
+on:
+  push:
+    paths: ['iso27001/**', '.github/workflows/iso27001.yml']
+  pull_request:
+    paths: ['iso27001/**', '.github/workflows/iso27001.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.9', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Server tests
+        working-directory: iso27001/server
+        run: python -m unittest discover -s tests -v
+
+  windows-client:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell   # Windows PowerShell 5.1, the version staff PCs run
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Scripts parse without errors
+        run: |
+          $Failed = $false
+          Get-ChildItem iso27001/client -Recurse -Include *.ps1, *.psm1 | ForEach-Object {
+            $Errors = $null
+            [Void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$Errors)
+            ForEach ($Item in $Errors) { Write-Host "$($_.Name):$($Item.Extent.StartLineNumber): $($Item.Message)"; $Failed = $true }
+          }
+          If ($Failed) { Exit 1 }
+          "PowerShell $($PSVersionTable.PSVersion)"
+
+      - name: Unit tests (Pester)
+        run: |
+          # The tests use the Pester 3/4 syntax that ships with Windows PowerShell 5.1.
+          Import-Module Pester -MaximumVersion 4.99 -Force
+          "Pester $((Get-Module Pester).Version)"
+          $Result = Invoke-Pester -Path iso27001/client/tests -PassThru
+          If ($Result.FailedCount -gt 0) { Exit 1 }
+
+      - name: Start the collection server
+        run: |
+          $Data = Join-Path $env:RUNNER_TEMP 'iso-data'
+          Start-Process python -ArgumentList 'iso27001/server/run_server.py', '--port', '8080', '--data-dir', $Data `
+            -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'server.log') -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'server.err')
+          For ($Try = 0; $Try -lt 30; $Try++) {
+            Try { [Void](Invoke-RestMethod http://127.0.0.1:8080/api/v1/health); Break } Catch { Start-Sleep -Seconds 1 }
+          }
+          $Token = (Get-Content (Join-Path $Data 'config.json') -Raw | ConvertFrom-Json).enrollment_token
+          $Config = @{ serverUrl = 'http://127.0.0.1:8080'; token = $Token; allowInsecureHttp = $true } | ConvertTo-Json
+          [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'client-config.json'), $Config)
+
+      - name: Real check on this Windows machine, no window (-Silent)
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File iso27001/client/Iso27001Check.ps1 -Silent -EmployeeId 'CI-0001' -Name 'CI Silent' -Department 'CI' -ConfigPath (Join-Path $env:RUNNER_TEMP 'client-config.json')
+          If ($LASTEXITCODE -ne 0) { Exit 1 }
+
+      - name: Real check through the WPF window (-SelfTest)
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File iso27001/client/Iso27001Check.ps1 -SelfTest -EmployeeId 'CI-0002' -Name 'CI Window' -Department 'CI' -ConfigPath (Join-Path $env:RUNNER_TEMP 'client-config.json')
+          If ($LASTEXITCODE -ne 0) { Exit 1 }
+
+      - name: Server stored both results
+        shell: python
+        run: |
+          import json, os, sqlite3
+          db = sqlite3.connect(os.path.join(os.environ["RUNNER_TEMP"], "iso-data", "results.sqlite3"))
+          rows = db.execute("SELECT person_name, hostname, os_caption, os_build, grade, score, pass_count, fail_count, unknown_count FROM submissions ORDER BY id").fetchall()
+          for row in rows:
+              print(row)
+          assert [row[0] for row in rows] == ["CI Silent", "CI Window"], rows
+          silent, window = (db.execute("SELECT COUNT(*) FROM results r JOIN submissions s ON s.id = r.submission_id WHERE s.person_name = ?", (name,)).fetchone()[0] for name in ("CI Silent", "CI Window"))
+          assert (silent, window) == (18, 28), (silent, window)   # automatic checks only / plus the 10 questions
+          for employee, text in db.execute("SELECT employee_id, inventory_json FROM submissions ORDER BY id"):
+              inventory = json.loads(text)
+              print(employee, json.dumps(inventory, ensure_ascii=False))
+              assert employee in ("CI-0001", "CI-0002"), employee
+              assert inventory["cpuName"] and inventory["memoryBytes"] > 0 and inventory["disks"], inventory
+          known = db.execute("SELECT COUNT(*) FROM results WHERE status != 'unknown'").fetchone()[0]
+          assert known >= 20, f"too few checks could be evaluated on a real Windows machine: {known}"
+
+      - name: Server log
+        if: always()
+        run: |
+          Get-Content (Join-Path $env:RUNNER_TEMP 'server.log'), (Join-Path $env:RUNNER_TEMP 'server.err') -ErrorAction SilentlyContinue |
+            ForEach-Object { $_ -replace 'password: .*', 'password: (hidden)' }

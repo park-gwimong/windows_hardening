@@ -1,0 +1,142 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="840" Height="780" MinWidth="660" MinHeight="540"
+        WindowStartupLocation="CenterScreen"
+        FontFamily="Malgun Gothic" FontSize="14"
+        Background="#F5F6F8" Foreground="#1C2430"
+        UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+  <!-- Layout only. All text is filled in from strings.ko.json and checks.json by Iso27001Check.ps1,
+       and all behaviour is attached there; this file has no code-behind and no event handlers. -->
+  <Window.Resources>
+    <Style x:Key="Primary" TargetType="Button">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="Background" Value="#1F4E8C"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Padding" Value="24,11"/>
+      <Setter Property="Margin" Value="0,0,10,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Chrome" Background="{TemplateBinding Background}" CornerRadius="6"
+                    BorderBrush="Transparent" BorderThickness="2" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Chrome" Property="Opacity" Value="0.88"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Chrome" Property="BorderBrush" Value="#0B2A55"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Secondary" TargetType="Button" BasedOn="{StaticResource Primary}">
+      <Setter Property="Foreground" Value="#1C2430"/>
+      <Setter Property="Background" Value="#E1E6EC"/>
+    </Style>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#DDE2E8"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="Padding" Value="22,18"/>
+      <Setter Property="Margin" Value="0,0,0,14"/>
+    </Style>
+    <Style x:Key="FieldLabel" TargetType="TextBlock">
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Margin" Value="0,0,0,5"/>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Padding" Value="8,7"/>
+      <Setter Property="BorderBrush" Value="#B9C1CC"/>
+    </Style>
+    <Style TargetType="RadioButton">
+      <Setter Property="Margin" Value="0,0,26,0"/>
+      <Setter Property="Padding" Value="5,0,0,0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+  </Window.Resources>
+
+  <Grid>
+    <!-- Page 1: who is using this PC, and the questionnaire -->
+    <ScrollViewer x:Name="PageStart" VerticalScrollBarVisibility="Auto">
+      <StackPanel Margin="30,26,30,30" MaxWidth="780">
+        <TextBlock x:Name="WelcomeHeading" FontSize="25" FontWeight="Bold"/>
+        <TextBlock x:Name="WelcomeBody" TextWrapping="Wrap" Foreground="#5F6B7A" Margin="0,8,0,18"/>
+
+        <Border Style="{StaticResource Card}">
+          <StackPanel>
+            <TextBlock x:Name="PersonHeading" FontSize="16" FontWeight="Bold" Margin="0,0,0,12"/>
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="16"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="16"/>
+                <ColumnDefinition Width="*"/>
+              </Grid.ColumnDefinitions>
+              <StackPanel Grid.Column="0">
+                <TextBlock x:Name="EmployeeIdLabel" Style="{StaticResource FieldLabel}"/>
+                <TextBox x:Name="EmployeeIdBox" MaxLength="32"/>
+              </StackPanel>
+              <StackPanel Grid.Column="2">
+                <TextBlock x:Name="NameLabel" Style="{StaticResource FieldLabel}"/>
+                <TextBox x:Name="NameBox" MaxLength="80"/>
+              </StackPanel>
+              <StackPanel Grid.Column="4">
+                <TextBlock x:Name="DepartmentLabel" Style="{StaticResource FieldLabel}"/>
+                <TextBox x:Name="DepartmentBox" MaxLength="80"/>
+              </StackPanel>
+            </Grid>
+          </StackPanel>
+        </Border>
+
+        <Border Style="{StaticResource Card}">
+          <StackPanel>
+            <TextBlock x:Name="QuestionsHeading" FontSize="16" FontWeight="Bold" TextWrapping="Wrap"/>
+            <StackPanel x:Name="QuestionList"/>
+          </StackPanel>
+        </Border>
+
+        <TextBlock x:Name="StartError" Foreground="#B3261E" FontWeight="SemiBold" TextWrapping="Wrap"
+                   Margin="0,0,0,12" Visibility="Collapsed"/>
+        <Button x:Name="StartButton" Style="{StaticResource Primary}" HorizontalAlignment="Left" FontSize="16"/>
+      </StackPanel>
+    </ScrollViewer>
+
+    <!-- Page 2: running -->
+    <StackPanel x:Name="PageRunning" Visibility="Collapsed" VerticalAlignment="Center" Margin="70,0" MaxWidth="640">
+      <TextBlock x:Name="RunningHeading" FontSize="24" FontWeight="Bold"/>
+      <TextBlock x:Name="RunningBody" TextWrapping="Wrap" Foreground="#5F6B7A" Margin="0,8,0,22"/>
+      <ProgressBar x:Name="Progress" Height="12" Minimum="0" Maximum="1" Foreground="#1F4E8C"/>
+    </StackPanel>
+
+    <!-- Page 3: result -->
+    <Grid x:Name="PageResult" Visibility="Collapsed" Margin="30,26,30,22">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="*"/>
+        <RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
+      <StackPanel Grid.Row="0" Margin="0,0,0,14">
+        <TextBlock x:Name="GradeLabel" FontSize="26" FontWeight="Bold"/>
+        <TextBlock x:Name="GradeBody" TextWrapping="Wrap" Margin="0,6,0,0"/>
+      </StackPanel>
+      <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+        <StackPanel x:Name="ResultList" Margin="0,0,8,0"/>
+      </ScrollViewer>
+      <StackPanel Grid.Row="2" Margin="0,14,0,0">
+        <TextBlock x:Name="StatusLabel" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,12"/>
+        <StackPanel Orientation="Horizontal">
+          <Button x:Name="RetryButton" Style="{StaticResource Primary}" Visibility="Collapsed"/>
+          <Button x:Name="SaveButton" Style="{StaticResource Secondary}"/>
+          <Button x:Name="CloseButton" Style="{StaticResource Secondary}"/>
+        </StackPanel>
+      </StackPanel>
+    </Grid>
+  </Grid>
+</Window>

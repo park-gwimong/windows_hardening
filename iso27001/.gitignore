@@ -1,0 +1,5 @@
+# Runtime data of the collection server: database, token and password hash.
+/server/data/
+__pycache__/
+# A filled-in client configuration contains the enrollment token.
+/client/client-config.json
