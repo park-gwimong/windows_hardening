@@ -56,27 +56,31 @@ jobs:
           $Result = Invoke-Pester -Path iso27001/client/tests -PassThru
           If ($Result.FailedCount -gt 0) { Exit 1 }
 
-      - name: Start the collection server
+      - name: Real checks on this Windows machine against a local server
         run: |
+          # One step: the runner stops background processes when the step that started them ends.
           $Data = Join-Path $env:RUNNER_TEMP 'iso-data'
-          Start-Process python -ArgumentList 'iso27001/server/run_server.py', '--port', '8080', '--data-dir', $Data `
+          $Server = Start-Process python -PassThru -ArgumentList 'iso27001/server/run_server.py', '--port', '8080', '--data-dir', $Data `
             -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'server.log') -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'server.err')
-          For ($Try = 0; $Try -lt 30; $Try++) {
-            Try { [Void](Invoke-RestMethod http://127.0.0.1:8080/api/v1/health); Break } Catch { Start-Sleep -Seconds 1 }
+          Try {
+            For ($Try = 0; $Try -lt 30; $Try++) {
+              Try { [Void](Invoke-RestMethod http://127.0.0.1:8080/api/v1/health); Break } Catch { Start-Sleep -Seconds 1 }
+            }
+            $Token = (Get-Content (Join-Path $Data 'config.json') -Raw | ConvertFrom-Json).enrollment_token
+            $ConfigPath = Join-Path $env:RUNNER_TEMP 'client-config.json'
+            $Config = @{ serverUrl = 'http://127.0.0.1:8080'; token = $Token; allowInsecureHttp = $true } | ConvertTo-Json
+            [IO.File]::WriteAllText($ConfigPath, $Config)
+
+            Write-Host '--- no window (-Silent) ---'
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File iso27001/client/Iso27001Check.ps1 -Silent -EmployeeId 'CI-0001' -Name 'CI Silent' -Department 'CI' -ConfigPath $ConfigPath
+            If ($LASTEXITCODE -ne 0) { Throw "-Silent run failed with exit code $LASTEXITCODE" }
+
+            Write-Host '--- WPF window (-SelfTest) ---'
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File iso27001/client/Iso27001Check.ps1 -SelfTest -EmployeeId 'CI-0002' -Name 'CI Window' -Department 'CI' -ConfigPath $ConfigPath
+            If ($LASTEXITCODE -ne 0) { Throw "-SelfTest run failed with exit code $LASTEXITCODE" }
+          } Finally {
+            Stop-Process -Id $Server.Id -Force -ErrorAction SilentlyContinue
           }
-          $Token = (Get-Content (Join-Path $Data 'config.json') -Raw | ConvertFrom-Json).enrollment_token
-          $Config = @{ serverUrl = 'http://127.0.0.1:8080'; token = $Token; allowInsecureHttp = $true } | ConvertTo-Json
-          [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'client-config.json'), $Config)
-
-      - name: Real check on this Windows machine, no window (-Silent)
-        run: |
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File iso27001/client/Iso27001Check.ps1 -Silent -EmployeeId 'CI-0001' -Name 'CI Silent' -Department 'CI' -ConfigPath (Join-Path $env:RUNNER_TEMP 'client-config.json')
-          If ($LASTEXITCODE -ne 0) { Exit 1 }
-
-      - name: Real check through the WPF window (-SelfTest)
-        run: |
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File iso27001/client/Iso27001Check.ps1 -SelfTest -EmployeeId 'CI-0002' -Name 'CI Window' -Department 'CI' -ConfigPath (Join-Path $env:RUNNER_TEMP 'client-config.json')
-          If ($LASTEXITCODE -ne 0) { Exit 1 }
 
       - name: Server stored both results
         shell: python
