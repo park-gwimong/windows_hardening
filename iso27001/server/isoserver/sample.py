@@ -47,6 +47,17 @@ def sample_documents(catalog_path: Path, count: int = 12, seed: int = 27001, now
             roll = randomizer.random()
             status = "pass" if roll < care else "unknown" if roll > 0.97 else "fail"
             results.append({"id": item["id"], "status": status, "value": "sample"})
+        known = {result["id"]: result["status"] for result in results}
+        for item in catalog.get("baseline", {}).get("items", []):
+            sources = [known[source] for source in item.get("from", [])]
+            roll = randomizer.random()
+            if item["type"] == "manual":
+                status = "unknown"
+            elif sources:
+                status = "fail" if "fail" in sources else "unknown" if "unknown" in sources else "pass"
+            else:
+                status = "pass" if roll < care else "unknown" if roll > 0.97 else "fail"
+            results.append({"id": item["id"], "status": status, "value": "sample"})
         manufacturer, model = randomizer.choice(MODELS)
         documents.append({
             "schemaVersion": 1, "submissionId": str(uuid.UUID(int=randomizer.getrandbits(128))),

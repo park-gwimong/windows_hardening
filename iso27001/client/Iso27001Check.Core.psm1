@@ -5,7 +5,7 @@
 # This file is intentionally ASCII-only so Windows PowerShell 5.1 reads it the same
 # with or without a BOM. All user-facing (Korean) text lives in the JSON files.
 
-$script:ClientVersion = '1.1.0'
+$script:ClientVersion = '1.2.0'
 $script:SchemaVersion = 1
 
 Function Get-IsoClientVersion { Return $script:ClientVersion }
@@ -142,8 +142,13 @@ namespace Iso27001Check
     }
     $Password = [Iso27001Check.NativePolicy]::ReadPassword()
     $Lockout = [Iso27001Check.NativePolicy]::ReadLockout()
+    # TIMEQ_FOREVER (all bits set) means the password never expires; reported as -1.
+    $MaxAgeSeconds = [Int64]$Password.MaximumPasswordAgeSeconds
+    $MaxAgeDays = -1
+    If ($MaxAgeSeconds -lt 4294967295) { $MaxAgeDays = [Int][Math]::Floor($MaxAgeSeconds / 86400) }
     Return @{
         MinLength = [Int]$Password.MinimumPasswordLength
+        MaxAgeDays = $MaxAgeDays
         LockoutThreshold = [Int]$Lockout.LockoutThreshold
     }
 }
@@ -183,6 +188,107 @@ Function Get-IsoLastUpdateDate {
     } Catch { }
     If ($Dates.Count -eq 0) { Return $null }
     Return ($Dates | Sort-Object -Descending | Select-Object -First 1)
+}
+
+Function Get-IsoShares {
+    # Shared folders except IPC$ and printer shares. Win32_Share shows what is shared right now; when it
+    # cannot be read, the registry gives the saved shares and whether Windows recreates the default shares.
+    $Names = $null
+    Try {
+        $Names = @(Get-CimInstance -ClassName Win32_Share -ErrorAction Stop |
+            Where-Object { (([Int64]$_.Type) -band 3) -eq 0 -and [String]$_.Name -ne 'print$' } |
+            ForEach-Object { [String]$_.Name })
+        $Source = 'live'
+    } Catch {
+        $Names = $null
+    }
+    If ($null -eq $Names) {
+        $Key = Get-Item -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Shares' -ErrorAction Stop
+        $Names = @($Key.GetValueNames() | Where-Object { $_ -and [String]$_ -ne 'print$' } | ForEach-Object { [String]$_ })
+        $AutoShare = Get-IsoRegValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' -Name 'AutoShareWks'
+        If ($null -eq $AutoShare -or [Int]$AutoShare -ne 0) { $Names += 'default shares (C$, ADMIN$)' }
+        $Source = 'registry'
+    }
+    Return @{ Names = $Names; Source = $Source }
+}
+
+Function Get-IsoInstalledProgramNames {
+    # Display names of installed programs. They stay on this PC; only names that match a listed pattern are reported.
+    $Names = @()
+    ForEach ($Root in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall')) {
+        Try {
+            ForEach ($Key in @(Get-ChildItem -LiteralPath $Root -ErrorAction Stop)) {
+                $Name = $Key.GetValue('DisplayName')
+                If ($Name) { $Names += [String]$Name }
+            }
+        } Catch { }
+    }
+    Return @($Names | Sort-Object -Unique)
+}
+
+Function ConvertFrom-IsoBcdOutput {
+    # 'bcdedit /enum bootmgr' lists the boot menu under 'displayorder', one {identifier} per line; field
+    # names are not localized. Returns the number of entries, or $null when the store could not be read.
+    Param ([String[]] $Lines)
+    $Count = 0
+    $InOrder = $false
+    ForEach ($Line in $Lines) {
+        $Text = [String]$Line
+        If ($Text -match '^displayorder\s+\{') {
+            $InOrder = $true
+            $Count++
+        } ElseIf ($InOrder -and $Text -match '^\s+\{') {
+            $Count++
+        } Else {
+            $InOrder = $false
+        }
+    }
+    If ($Count -eq 0) { Return $null }
+    Return $Count
+}
+
+Function Get-IsoStartupEntries {
+    # Programs started at sign-in: the Run/RunOnce registry keys and the Startup folders.
+    $List = @()
+    ForEach ($Path in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
+            'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce')) {
+        Try {
+            $Key = Get-Item -LiteralPath $Path -ErrorAction Stop
+            ForEach ($ValueName in @($Key.GetValueNames())) {
+                If ($ValueName) { $List += @{ Name = [String]$ValueName; Command = [String]$Key.GetValue($ValueName) } }
+            }
+        } Catch { }
+    }
+    ForEach ($Folder in @([Environment]::GetFolderPath('Startup'), [Environment]::GetFolderPath('CommonStartup'))) {
+        If ($Folder -and (Test-Path -LiteralPath $Folder -PathType Container)) {
+            ForEach ($File in @(Get-ChildItem -LiteralPath $Folder -File -ErrorAction SilentlyContinue)) {
+                $List += @{ Name = [String]$File.Name; Command = [String]$File.FullName }
+            }
+        }
+    }
+    Return @{ Items = $List }
+}
+
+Function Get-IsoUnsignedProcesses {
+    # Running programs this user can see whose file has no valid digital signature. Windows' own folder
+    # and Store apps (signed as a package, not per file) are skipped.
+    $Paths = @(Get-Process -ErrorAction SilentlyContinue | ForEach-Object { Try { [String]$_.Path } Catch { '' } } |
+        Where-Object { $_ } | Sort-Object -Unique)
+    $Windows = ([String]$env:SystemRoot).TrimEnd('\') + '\'
+    $Unsigned = @()
+    $Checked = 0
+    ForEach ($Path in $Paths) {
+        If ($Path.StartsWith($Windows, [StringComparison]::OrdinalIgnoreCase) -or $Path -match '\\WindowsApps\\') { Continue }
+        Try {
+            $Signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+            $Checked++
+            If ([String]$Signature.Status -ne 'Valid') { $Unsigned += $Path }
+        } Catch { }
+    }
+    Return @{ Checked = $Checked; Paths = $Unsigned }
 }
 
 Function Get-IsoFacts {
@@ -296,6 +402,114 @@ Function Get-IsoFacts {
             $Value = Get-IsoRegValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -Name 'UEFISecureBootEnabled'
             If ($null -eq $Value) { $null } Else { ([Int]$Value -eq 1) }
         }
+        # --- Facts used only by the vulnerability checklist (PC-xx / H-xx) -----------------
+        # List facts are wrapped in a hashtable so an empty list is not mistaken for "not collected".
+        RecoveryConsoleAutoLogon = {
+            $Value = Get-IsoRegValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Setup\RecoveryConsole' -Name 'SecurityLevel'
+            ($null -ne $Value -and [Int]$Value -eq 1)
+        }
+        Shares = { Get-IsoShares }
+        RunningServices = {
+            $Names = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { Try { [String]$_.Status -eq 'Running' } Catch { $false } } | ForEach-Object { [String]$_.Name })
+            If ($Names.Count -eq 0) { Throw 'No service could be listed.' }
+            @{ Names = $Names }
+        }
+        InstalledPrograms = { @{ Names = @(Get-IsoInstalledProgramNames) } }
+        Volumes = {
+            $List = @()
+            ForEach ($Disk in @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction Stop)) {
+                $List += @{ Name = [String]$Disk.DeviceID; FileSystem = [String]$Disk.FileSystem }
+            }
+            @{ Items = $List }
+        }
+        BootEntryCount = {
+            # Needs administrator rights; without them the output has no entries and the fact stays $null.
+            ConvertFrom-IsoBcdOutput -Lines @(& bcdedit.exe /enum bootmgr 2>$null)
+        }
+        OtherWindowsVolumes = {
+            $Found = @()
+            ForEach ($Disk in @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction Stop)) {
+                $Root = [String]$Disk.DeviceID
+                If ($Root -and $Root -ne [String]$env:SystemDrive -and
+                    (Test-Path -LiteralPath ($Root + '\Windows\System32\ntoskrnl.exe') -PathType Leaf)) { $Found += $Root }
+            }
+            @{ Names = $Found }
+        }
+        IeCachePersistent = {
+            # 0 = empty the temporary internet files folder when the browser closes; -1 = not set.
+            $Value = Get-IsoRegValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings\Cache' -Name 'Persistent'
+            If ($null -eq $Value) {
+                $Value = Get-IsoRegValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings\Cache' -Name 'Persistent'
+            }
+            If ($null -eq $Value) { -1 } Else { [Int]$Value }
+        }
+        ActiveXFiles = {
+            $Folder = Join-Path ([String]$env:SystemRoot) 'Downloaded Program Files'
+            $Names = @()
+            If (Test-Path -LiteralPath $Folder -PathType Container) {
+                $Names = @(Get-ChildItem -LiteralPath $Folder -File -ErrorAction Stop |
+                    Where-Object { @('.ocx', '.dll', '.cab', '.exe') -contains ([String]$_.Extension).ToLowerInvariant() } |
+                    ForEach-Object { [String]$_.Name })
+            }
+            @{ Names = $Names }
+        }
+        RemoteAssistanceEnabled = {
+            $Value = Get-IsoRegValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Name 'fAllowToGetHelp'
+            If ($null -eq $Value) {
+                $Value = Get-IsoRegValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance' -Name 'fAllowToGetHelp'
+            }
+            If ($null -eq $Value) { $null } Else { ([Int]$Value -ne 0) }
+        }
+        AppInit = {
+            $Load = 0
+            $Dlls = @()
+            $Readable = $false
+            ForEach ($Path in @('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows',
+                    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows')) {
+                If (Test-Path -LiteralPath $Path) { $Readable = $true }
+                $Value = Get-IsoRegValue -Path $Path -Name 'LoadAppInit_DLLs'
+                If ($null -ne $Value -and [Int]$Value -ne 0) { $Load = [Int]$Value }
+                $Names = ([String](Get-IsoRegValue -Path $Path -Name 'AppInit_DLLs')).Trim()
+                If ($Names) { $Dlls += $Names }
+            }
+            If (-not $Readable) { Throw 'The AppInit registry key could not be read.' }
+            @{ Load = $Load; Dlls = $Dlls }
+        }
+        ExeAssociation = {
+            @{
+                Extension = [String](Get-IsoRegValue -Path 'HKLM:\SOFTWARE\Classes\.exe' -Name '(default)')
+                Command = [String](Get-IsoRegValue -Path 'HKLM:\SOFTWARE\Classes\exefile\shell\open\command' -Name '(default)')
+                UserExtension = [String](Get-IsoRegValue -Path 'HKCU:\Software\Classes\.exe' -Name '(default)')
+                UserCommand = [String](Get-IsoRegValue -Path 'HKCU:\Software\Classes\exefile\shell\open\command' -Name '(default)')
+            }
+        }
+        Services = {
+            $List = @()
+            ForEach ($Service in @(Get-CimInstance -ClassName Win32_Service -ErrorAction Stop)) {
+                $List += @{ Name = [String]$Service.Name; Path = [String]$Service.PathName }
+            }
+            If ($List.Count -eq 0) { Throw 'No service could be listed.' }
+            @{ Items = $List }
+        }
+        IfeoDebuggers = {
+            $Found = @()
+            $Root = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+            ForEach ($Key in @(Get-ChildItem -LiteralPath $Root -ErrorAction Stop)) {
+                $Debugger = $Key.GetValue('Debugger')
+                If ($Debugger) { $Found += ([String]$Key.PSChildName + '=' + [String]$Debugger) }
+            }
+            @{ Names = $Found }
+        }
+        Winlogon = {
+            $Machine = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+            @{
+                Shell = [String](Get-IsoRegValue -Path $Machine -Name 'Shell')
+                Userinit = [String](Get-IsoRegValue -Path $Machine -Name 'Userinit')
+                UserShell = [String](Get-IsoRegValue -Path 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'Shell')
+            }
+        }
+        StartupEntries = { Get-IsoStartupEntries }
+        UnsignedProcesses = { Get-IsoUnsignedProcesses }
     }
 
     $Step = 0
@@ -469,6 +683,256 @@ Function Test-IsoFacts {
     Return $Results
 }
 
+Function Join-IsoNames {
+    # Short evidence text: at most $Limit names, then how many were left out.
+    Param ($Names, [Int] $Limit = 8)
+    $All = @($Names)
+    If ($All.Count -eq 0) { Return 'none' }
+    If ($All.Count -le $Limit) { Return ($All -join ', ') }
+    Return ((@($All[0..($Limit - 1)]) -join ', ') + " (+$($All.Count - $Limit) more)")
+}
+
+Function Find-IsoMatches {
+    # The names that contain one of the patterns (plain text, case-insensitive). Wrap the call in @().
+    Param ($Names, $Patterns)
+    $Found = @()
+    ForEach ($Name in @($Names)) {
+        ForEach ($Pattern in @($Patterns)) {
+            If ([String]$Pattern -and ([String]$Name).IndexOf([String]$Pattern, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $Found += [String]$Name
+                Break
+            }
+        }
+    }
+    Return $Found
+}
+
+Function Test-IsoBaselineFacts {
+    <#
+    .SYNOPSIS
+        Pure evaluation of the vulnerability checklist (catalog 'baseline': PC-xx and H-xx). No system access.
+        An item with 'from' takes the result of the ISO checks it names; 'question' items are answered by the
+        person and are not produced here; 'manual' items are always reported as unknown (to be reviewed).
+    #>
+    Param (
+        [Parameter(Mandatory = $true)][Hashtable] $Facts,
+        [Parameter(Mandatory = $true)] $Catalog,
+        $IsoResults = @()
+    )
+
+    $Results = @()
+    If ($null -eq $Catalog.baseline) { Return $Results }
+    $Limits = $Catalog.baseline.params
+    $TempPath = '\\(Temp|Tmp)\\'
+    # id -> @{ Good = $true / $false / $null (could not be decided); Value = evidence }
+    $Own = @{}
+
+    $Policy = $Facts.PasswordPolicy
+    If ($null -ne $Policy -and $null -ne $Policy.MaxAgeDays) {
+        $Age = [Int]$Policy.MaxAgeDays
+        $AgeText = 'unlimited'
+        If ($Age -ge 0) { $AgeText = [String]$Age }
+        $Own['PC-01'] = @{ Good = ($Age -ge 1 -and $Age -le [Int]$Limits.maxPasswordAgeDays); Value = "maximumPasswordAgeDays=$AgeText" }
+    }
+    If ($null -ne $Policy -and $null -ne $Policy.MinLength) {
+        $Own['PC-02'] = @{ Good = ([Int]$Policy.MinLength -ge [Int]$Limits.minPasswordLength); Value = "minimumPasswordLength=$($Policy.MinLength)" }
+    }
+    If ($null -ne $Facts.RecoveryConsoleAutoLogon) {
+        $Own['PC-15'] = @{ Good = (-not $Facts.RecoveryConsoleAutoLogon); Value = "recoveryConsoleAutoLogon=$($Facts.RecoveryConsoleAutoLogon)" }
+    }
+    If ($null -ne $Facts.Shares) {
+        $Names = @($Facts.Shares.Names)
+        $Own['PC-03'] = @{ Good = ($Names.Count -eq 0); Value = "shares=$(Join-IsoNames $Names); source=$($Facts.Shares.Source)" }
+    }
+    If ($null -ne $Facts.RunningServices) {
+        $Names = @($Facts.RunningServices.Names | Where-Object { @($Limits.unnecessaryServices) -contains $_ })
+        $Own['PC-04'] = @{ Good = ($Names.Count -eq 0); Value = "unnecessaryRunning=$(Join-IsoNames $Names)" }
+    }
+    If ($null -ne $Facts.InstalledPrograms) {
+        $Names = @(Find-IsoMatches -Names $Facts.InstalledPrograms.Names -Patterns $Limits.messengerPatterns)
+        $Own['PC-05'] = @{ Good = ($Names.Count -eq 0); Value = "messengers=$(Join-IsoNames $Names)" }
+        $Names = @(Find-IsoMatches -Names $Facts.InstalledPrograms.Names -Patterns $Limits.harmfulProgramPatterns)
+        $Own['H-07'] = @{ Good = ($Names.Count -eq 0); Value = "listedPrograms=$(Join-IsoNames $Names)" }
+    }
+    If ($null -ne $Facts.Volumes) {
+        # A locked BitLocker volume reports no file system; it is left out.
+        $Known = @($Facts.Volumes.Items | Where-Object { $_.FileSystem })
+        $Bad = @($Known | Where-Object { @('NTFS', 'ReFS') -notcontains [String]$_.FileSystem })
+        If ($Known.Count -gt 0) {
+            $Own['PC-16'] = @{ Good = ($Bad.Count -eq 0); Value = (@($Known | ForEach-Object { "$($_.Name)=$($_.FileSystem)" }) -join ', ') }
+        }
+    }
+    If ($null -ne $Facts.BootEntryCount) {
+        $Own['PC-17'] = @{ Good = ([Int]$Facts.BootEntryCount -le 1); Value = "bootEntries=$($Facts.BootEntryCount)" }
+    } ElseIf ($null -ne $Facts.OtherWindowsVolumes -and @($Facts.OtherWindowsVolumes.Names).Count -gt 0) {
+        $Own['PC-17'] = @{ Good = $false; Value = "otherWindowsOn=$(Join-IsoNames $Facts.OtherWindowsVolumes.Names)" }
+    } Else {
+        $Own['PC-17'] = @{ Good = $null; Value = 'boot configuration needs administrator rights' }
+    }
+    If ($null -ne $Facts.IeCachePersistent) {
+        $Persistent = [Int]$Facts.IeCachePersistent
+        $PersistentText = 'notSet'
+        If ($Persistent -ge 0) { $PersistentText = [String]$Persistent }
+        $Own['PC-18'] = @{ Good = ($Persistent -eq 0); Value = "persistent=$PersistentText" }
+    }
+
+    # PC-12: the screen saver (or the machine inactivity limit) locks the screen within the limit.
+    $LockLimit = [Int]$Limits.maxScreenSaverSeconds
+    $LockGood = $null
+    $LockEvidence = @()
+    If ($null -ne $Facts.ScreenSaver) {
+        $LockEvidence += "screenSaver: active=$($Facts.ScreenSaver.Active), secure=$($Facts.ScreenSaver.Secure), timeout=$($Facts.ScreenSaver.Timeout)"
+        $LockGood = ($Facts.ScreenSaver.Active -and $Facts.ScreenSaver.Secure -and $Facts.ScreenSaver.Timeout -gt 0 -and $Facts.ScreenSaver.Timeout -le $LockLimit)
+    }
+    If ($null -ne $Facts.InactivityLimit) {
+        $LockEvidence += "inactivityLimit=$($Facts.InactivityLimit)"
+        If ($Facts.InactivityLimit -gt 0 -and $Facts.InactivityLimit -le $LockLimit) { $LockGood = $true } ElseIf ($null -eq $LockGood) { $LockGood = $false }
+    }
+    $Own['PC-12'] = @{ Good = $LockGood; Value = ($LockEvidence -join '; ') }
+
+    If ($null -ne $Facts.ActiveXFiles) {
+        $Names = @($Facts.ActiveXFiles.Names)
+        $Own['PC-14'] = @{ Good = ($Names.Count -eq 0); Value = "activeXFiles=$(Join-IsoNames $Names)" }
+    }
+    If ($null -ne $Facts.RemoteAssistanceEnabled) {
+        $Own['PC-19'] = @{ Good = (-not $Facts.RemoteAssistanceEnabled); Value = "remoteAssistanceEnabled=$($Facts.RemoteAssistanceEnabled)" }
+    }
+    If ($null -ne $Facts.AppInit) {
+        $Own['H-01'] = @{ Good = ([Int]$Facts.AppInit.Load -eq 0); Value = "loadAppInitDlls=$($Facts.AppInit.Load); appInitDlls=$(Join-IsoNames $Facts.AppInit.Dlls)" }
+    }
+    If ($null -ne $Facts.Services) {
+        $Names = @($Facts.Services.Items | Where-Object { [String]$_.Path -match ('\\Users\\|\\Downloads\\|' + $TempPath) } | ForEach-Object { [String]$_.Name })
+        $Own['H-02'] = @{ Good = ($Names.Count -eq 0); Value = "servicesInUserOrTempFolders=$(Join-IsoNames $Names)" }
+    }
+    If ($null -ne $Facts.ExeAssociation -and ($Facts.ExeAssociation.Extension -or $Facts.ExeAssociation.Command)) {
+        $Extension = [String]$Facts.ExeAssociation.Extension
+        $Command = [String]$Facts.ExeAssociation.Command
+        If ($Facts.ExeAssociation.UserExtension) { $Extension = [String]$Facts.ExeAssociation.UserExtension }
+        If ($Facts.ExeAssociation.UserCommand) { $Command = [String]$Facts.ExeAssociation.UserCommand }
+        $Own['H-03'] = @{ Good = ($Extension -eq 'exefile' -and $Command.Trim() -eq '"%1" %*'); Value = "exeClass=$Extension; openCommand=$Command" }
+    }
+    If ($null -ne $Facts.IfeoDebuggers) {
+        $Names = @($Facts.IfeoDebuggers.Names)
+        $Own['H-05'] = @{ Good = ($Names.Count -eq 0); Value = "debuggers=$(Join-IsoNames $Names)" }
+    }
+    If ($null -ne $Facts.Winlogon -and ($Facts.Winlogon.Shell -or $Facts.Winlogon.Userinit)) {
+        $ShellGood = (([String]$Facts.Winlogon.Shell).Trim() -eq 'explorer.exe') -and (-not $Facts.Winlogon.UserShell)
+        $UserinitGood = ([String]$Facts.Winlogon.Userinit -match '^\s*([A-Za-z]:\\Windows\\system32\\)?userinit\.exe\s*,?\s*$')
+        $Own['H-06'] = @{ Good = ($ShellGood -and $UserinitGood)
+            Value = "shell=$($Facts.Winlogon.Shell); userinit=$($Facts.Winlogon.Userinit); userShell=$($Facts.Winlogon.UserShell)" }
+    }
+    If ($null -ne $Facts.StartupEntries) {
+        $Entries = @($Facts.StartupEntries.Items)
+        # A script host as the program itself, not as part of a folder name.
+        $Launcher = '(^|[\\"\s])(wscript|cscript|mshta|powershell|pwsh)\.exe(["\s]|$)|^\s*(wscript|cscript|mshta|powershell|pwsh)(\s|$)'
+        $ScriptFile = '\.(vbs|vbe|js|jse|wsf|wsh|hta|ps1|scr)"?\s*$'
+        $Names = @($Entries | Where-Object { [String]$_.Command -match $TempPath -or [String]$_.Command -match $Launcher -or [String]$_.Command -match $ScriptFile } |
+            ForEach-Object { [String]$_.Name })
+        $Own['H-08'] = @{ Good = ($Names.Count -eq 0); Value = "startupEntries=$($Entries.Count); suspicious=$(Join-IsoNames $Names)" }
+    }
+    If ($null -ne $Facts.UnsignedProcesses) {
+        $Paths = @($Facts.UnsignedProcesses.Paths)
+        $Files = @($Paths | ForEach-Object { ([String]$_).Substring(([String]$_).LastIndexOf('\') + 1) })
+        # No signature is not proof of malware: only a temporary-folder location decides; the rest is reviewed.
+        $ProcessGood = $null
+        If ($Paths.Count -eq 0 -and [Int]$Facts.UnsignedProcesses.Checked -gt 0) { $ProcessGood = $true }
+        ElseIf (@($Paths | Where-Object { [String]$_ -match $TempPath }).Count -gt 0) { $ProcessGood = $false }
+        $Own['H-09'] = @{ Good = $ProcessGood; Value = "checked=$($Facts.UnsignedProcesses.Checked); unsigned=$(Join-IsoNames $Files)" }
+    }
+
+    $IsoStatus = @{}
+    $IsoValue = @{}
+    ForEach ($Result in @($IsoResults)) {
+        $IsoStatus[[String]$Result.id] = [String]$Result.status
+        $IsoValue[[String]$Result.id] = [String]$Result.value
+    }
+    ForEach ($Item in @($Catalog.baseline.items)) {
+        $Id = [String]$Item.id
+        If ([String]$Item.type -eq 'question') { Continue }
+        $Sources = @($Item.from | Where-Object { $_ })
+        If ($Sources.Count -gt 0) {
+            $Statuses = @()
+            $Evidence = @()
+            ForEach ($Source in $Sources) {
+                $Status = $IsoStatus[[String]$Source]
+                If (-not $Status) { $Status = 'unknown' }
+                $Statuses += $Status
+                $Evidence += ([String]$Source + ': ' + [String]$IsoValue[[String]$Source])
+            }
+            $Combined = 'pass'
+            If ($Statuses -contains 'fail') { $Combined = 'fail' } ElseIf ($Statuses -contains 'unknown') { $Combined = 'unknown' }
+            $Results += New-IsoResult -Id $Id -Status $Combined -Value ($Evidence -join ' | ')
+        } ElseIf ([String]$Item.type -eq 'manual') {
+            $Results += New-IsoResult -Id $Id -Status 'unknown' -Value 'manual review'
+        } ElseIf ($Own.ContainsKey($Id)) {
+            $Results += New-IsoResult -Id $Id -Status (ConvertTo-IsoStatus $Own[$Id].Good) -Value ([String]$Own[$Id].Value)
+        } Else {
+            $Results += New-IsoResult -Id $Id -Status 'unknown'
+        }
+    }
+    Return $Results
+}
+
+Function Get-IsoQuestions {
+    # Everything the person answers: the ISO questions, then the checklist items of type 'question'.
+    Param ([Parameter(Mandatory = $true)] $Catalog)
+    $List = @($Catalog.questions)
+    If ($null -ne $Catalog.baseline) {
+        ForEach ($Item in @($Catalog.baseline.items)) {
+            If ([String]$Item.type -eq 'question') { $List += [PSCustomObject]@{ id = [String]$Item.id; title = [String]$Item.question } }
+        }
+    }
+    Return $List
+}
+
+Function Get-IsoCatalogItems {
+    # id -> catalog entry for everything a result can refer to (ISO checks, questions, checklist items).
+    Param ([Parameter(Mandatory = $true)] $Catalog)
+    $Items = @{}
+    ForEach ($Item in (@($Catalog.checks) + @($Catalog.questions))) { $Items[[String]$Item.id] = $Item }
+    If ($null -ne $Catalog.baseline) {
+        ForEach ($Item in @($Catalog.baseline.items)) { $Items[[String]$Item.id] = $Item }
+    }
+    Return $Items
+}
+
+Function Select-IsoShownResults {
+    # Results to show the person. A checklist item that only repeats ISO checks ('from') would list the same
+    # problem twice, so it is left out here; it is still sent to the server.
+    Param ($Results, [Parameter(Mandatory = $true)] $Catalog)
+    $Items = Get-IsoCatalogItems -Catalog $Catalog
+    Return @($Results | Where-Object {
+            $Item = $Items[[String]$_.id]
+            ($null -eq $Item) -or (@($Item.from | Where-Object { $_ }).Count -eq 0)
+        })
+}
+
+Function Get-IsoBaselineScore {
+    <#
+    .SYNOPSIS
+        Security level against the vulnerability checklist: passed weight / (passed + failed weight) x 100.
+        Unknown results are excluded. Score is $null when nothing could be evaluated.
+        The server recomputes this with the same rule (score_baseline); keep both in sync.
+    #>
+    Param ([Parameter(Mandatory = $true)] $Results, [Parameter(Mandatory = $true)] $Catalog)
+    $Summary = @{ Score = $null; Pass = 0; Fail = 0; Unknown = 0 }
+    If ($null -eq $Catalog.baseline) { Return $Summary }
+    $Status = @{}
+    ForEach ($Result in @($Results)) { $Status[[String]$Result.id] = [String]$Result.status }
+    $Earned = 0
+    $Possible = 0
+    ForEach ($Item in @($Catalog.baseline.items)) {
+        $Weight = [Int]$Catalog.baseline.weights.PSObject.Properties[[String]$Item.severity].Value
+        Switch ([String]$Status[[String]$Item.id]) {
+            'pass' { $Summary.Pass++; $Earned += $Weight; $Possible += $Weight }
+            'fail' { $Summary.Fail++; $Possible += $Weight }
+            'unknown' { $Summary.Unknown++ }
+        }
+    }
+    If ($Possible -gt 0) { $Summary.Score = [Int][Math]::Round(100.0 * $Earned / $Possible) }
+    Return $Summary
+}
+
 Function ConvertTo-IsoAnswerResult {
     # Every question is phrased so that "yes" is the secure answer.
     Param ([String] $Id, [ValidateSet('yes', 'no', 'unknown')][String] $Answer)
@@ -481,6 +945,7 @@ Function Get-IsoScore {
     <#
     .SYNOPSIS
         Weighted score (high=3, medium=2, low=1) over pass/fail results; unknown results are excluded.
+        Results of the vulnerability checklist are scored separately (Get-IsoBaselineScore) and skipped here.
         Grade: risk = any high-severity failure or score below 60; warn = any other failure; good = none.
         The server recomputes this with the same rule; keep both in sync.
     #>
@@ -488,9 +953,12 @@ Function Get-IsoScore {
 
     $Severity = @{}
     ForEach ($Item in (@($Catalog.checks) + @($Catalog.questions))) { $Severity[[String]$Item.id] = [String]$Item.severity }
+    $Baseline = @{}
+    If ($null -ne $Catalog.baseline) { ForEach ($Item in @($Catalog.baseline.items)) { $Baseline[[String]$Item.id] = $true } }
     $Weights = @{ high = 3; medium = 2; low = 1 }
     $Earned = 0; $Possible = 0; $Pass = 0; $Fail = 0; $Unknown = 0; $HighFail = $false
     ForEach ($Result in $Results) {
+        If ($Baseline.ContainsKey([String]$Result.id)) { Continue }
         $Level = $Severity[[String]$Result.id]
         If (-not $Weights.ContainsKey([String]$Level)) { $Level = 'medium' }
         Switch ([String]$Result.status) {
@@ -735,8 +1203,8 @@ Function Format-IsoResultText {
         [Parameter(Mandatory = $true)] $Catalog,
         [Parameter(Mandatory = $true)] $Strings
     )
-    $Items = @{}
-    ForEach ($Item in (@($Catalog.checks) + @($Catalog.questions))) { $Items[[String]$Item.id] = $Item }
+    $Items = Get-IsoCatalogItems -Catalog $Catalog
+    $Shown = Select-IsoShownResults -Results $Results -Catalog $Catalog
     $NewLine = "`r`n"
     $Builder = New-Object Text.StringBuilder
     $Sections = @(
@@ -746,7 +1214,7 @@ Function Format-IsoResultText {
     )
     ForEach ($Section in $Sections) {
         [Void]$Builder.Append([String]$Section[1] + $NewLine)
-        $Matching = @($Results | Where-Object { [String]$_.status -eq $Section[0] })
+        $Matching = @($Shown | Where-Object { [String]$_.status -eq $Section[0] })
         If ($Matching.Count -eq 0) { [Void]$Builder.Append('  ' + [String]$Strings.noneText + $NewLine) }
         ForEach ($Result in $Matching) {
             $Item = $Items[[String]$Result.id]

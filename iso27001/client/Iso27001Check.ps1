@@ -59,22 +59,34 @@ Function Invoke-IsoRun {
 
     $Facts = Get-IsoFacts -Progress $Progress
     $Results = @(Test-IsoFacts -Facts $Facts -Params $script:Catalog.params)
-    ForEach ($Question in @($script:Catalog.questions)) {
+    $Results += @(Test-IsoBaselineFacts -Facts $Facts -Catalog $script:Catalog -IsoResults $Results)
+    ForEach ($Question in @(Get-IsoQuestions -Catalog $script:Catalog)) {
         $Id = [String]$Question.id
         If ($Answers.ContainsKey($Id)) { $Results += ConvertTo-IsoAnswerResult -Id $Id -Answer $Answers[$Id] }
     }
     $Score = Get-IsoScore -Results $Results -Catalog $script:Catalog
+    $Baseline = Get-IsoBaselineScore -Results $Results -Catalog $script:Catalog
     $Device = Get-IsoDeviceInfo -Facts $Facts
     $Inventory = Get-IsoInventory
     $Payload = New-IsoPayload -Results $Results -Device $Device -Catalog $script:Catalog -EmployeeId $PersonId `
         -Name $PersonName -Department $PersonDepartment -Inventory $Inventory
-    Return @{ Results = $Results; Score = $Score; Payload = $Payload }
+    Return @{ Results = $Results; Score = $Score; Baseline = $Baseline; Payload = $Payload }
+}
+
+Function Get-IsoBaselineLine {
+    # One line with the security level against the vulnerability checklist; empty when it could not be scored.
+    Param ($Run)
+    If ($null -eq $Run.Baseline -or $null -eq $Run.Baseline.Score) { Return '' }
+    Return "$($script:Strings.baselineScoreLabel): $($Run.Baseline.Score)"
 }
 
 Function Get-IsoSummaryText {
     Param ($Run)
     $Grade = Get-IsoGradeText -Grade $Run.Score.Grade -Strings $script:Strings
-    $Header = "$($script:Strings.resultHeading): $($Grade.Label)  ($($script:Strings.scoreLabel) $($Run.Score.Score))`r`n$($Grade.Body)`r`n`r`n"
+    $Header = "$($script:Strings.resultHeading): $($Grade.Label)  ($($script:Strings.scoreLabel) $($Run.Score.Score))`r`n$($Grade.Body)`r`n"
+    $BaselineLine = Get-IsoBaselineLine -Run $Run
+    If ($BaselineLine) { $Header += $BaselineLine + "`r`n" }
+    $Header += "`r`n"
     Return ($Header + (Format-IsoResultText -Results $Run.Results -Catalog $script:Catalog -Strings $script:Strings))
 }
 
@@ -89,8 +101,8 @@ If ($Silent) {
     }
     $Run = Invoke-IsoRun -PersonId $EmployeeId -PersonName $Name -PersonDepartment $Department
     $Outcome = Submit-IsoPayload -Payload $Run.Payload -Config $script:Config
-    Write-Output ("grade={0} score={1} pass={2} fail={3} unknown={4} send={5}" -f $Run.Score.Grade, $Run.Score.Score,
-        $Run.Score.Pass, $Run.Score.Fail, $Run.Score.Unknown, $Outcome.Code)
+    Write-Output ("grade={0} score={1} pass={2} fail={3} unknown={4} baseline={5} send={6}" -f $Run.Score.Grade, $Run.Score.Score,
+        $Run.Score.Pass, $Run.Score.Fail, $Run.Score.Unknown, $Run.Baseline.Score, $Outcome.Code)
     If ($Outcome.Ok) { Exit 0 }
     If ($Outcome.Message) { Write-Output ('send error: ' + [String]$Outcome.Message) }
     Exit 2
@@ -113,7 +125,7 @@ If ($Console) {
     Write-Host ''
     Write-Host ([String]$script:Strings.questionsHeading)
     $Answers = @{}
-    ForEach ($Question in @($script:Catalog.questions)) {
+    ForEach ($Question in @(Get-IsoQuestions -Catalog $script:Catalog)) {
         Write-Host ''
         Write-Host ([String]$Question.title)
         $Choice = ''
@@ -221,9 +233,9 @@ Function Add-IsoQuestion {
 
 Function Add-IsoResultSection {
     Param ([String] $Heading, [String] $Status, [String] $Color)
-    $Items = @{}
-    ForEach ($Item in (@($script:Catalog.checks) + @($script:Catalog.questions))) { $Items[[String]$Item.id] = $Item }
-    $Matching = @($script:State.Run.Results | Where-Object { [String]$_.status -eq $Status })
+    $Items = Get-IsoCatalogItems -Catalog $script:Catalog
+    $Matching = @(Select-IsoShownResults -Results $script:State.Run.Results -Catalog $script:Catalog |
+        Where-Object { [String]$_.status -eq $Status })
     $List = $script:Ui.ResultList
     [Void]$List.Children.Add((New-IsoText -Text ("$Heading ($($Matching.Count))") -Bold -Top 10 -Size 16))
     If ($Matching.Count -eq 0) {
@@ -264,6 +276,8 @@ Function Show-IsoResultPage {
     $script:Ui.GradeLabel.Foreground = Get-IsoBrush $Color
     $script:Ui.GradeLabel.Text = "$($script:Strings.resultHeading): $($Grade.Label)   ($($script:Strings.scoreLabel) $($Run.Score.Score))"
     $script:Ui.GradeBody.Text = $Grade.Body
+    $BaselineLine = Get-IsoBaselineLine -Run $Run
+    If ($BaselineLine) { $script:Ui.GradeBody.Text = $Grade.Body + "`r`n" + $BaselineLine }
     $script:Ui.ResultList.Children.Clear()
     Add-IsoResultSection -Heading ([String]$script:Strings.sectionFail) -Status 'fail' -Color $script:Colors.Risk
     Add-IsoResultSection -Heading ([String]$script:Strings.sectionUnknown) -Status 'unknown' -Color $script:Colors.Muted
@@ -302,7 +316,7 @@ Function Start-IsoGuiCheck {
             If ($script:Ui.Radios[$Id][$Key].IsChecked -eq $true) { $Answers[$Id] = $Key }
         }
     }
-    If ($Answers.Count -lt @($script:Catalog.questions).Count) { Show-IsoStartError ([String]$script:Strings.needAnswers); Return }
+    If ($Answers.Count -lt @(Get-IsoQuestions -Catalog $script:Catalog).Count) { Show-IsoStartError ([String]$script:Strings.needAnswers); Return }
 
     Show-IsoPage 'PageRunning'
     $Progress = {
@@ -350,7 +364,7 @@ Function Show-IsoWindow {
 
     $script:Ui.Radios = @{}
     $Number = 0
-    ForEach ($Question in @($script:Catalog.questions)) {
+    ForEach ($Question in @(Get-IsoQuestions -Catalog $script:Catalog)) {
         $Number++
         Add-IsoQuestion -Question $Question -Number $Number
     }
@@ -394,8 +408,8 @@ If ($SelfTest) {
     If ($script:Ui.ContainsKey('ResultList')) { $Shown = $script:Ui.ResultList.Children.Count }
     $Ok = ($null -ne $Run -and $null -ne $Outcome -and $Outcome.Ok -and $script:State.Errors.Count -eq 0 -and $Shown -gt 0)
     If ($null -ne $Run) {
-        Write-Output ("selftest grade={0} score={1} pass={2} fail={3} unknown={4} shownElements={5}" -f $Run.Score.Grade,
-            $Run.Score.Score, $Run.Score.Pass, $Run.Score.Fail, $Run.Score.Unknown, $Shown)
+        Write-Output ("selftest grade={0} score={1} pass={2} fail={3} unknown={4} baseline={5} shownElements={6}" -f $Run.Score.Grade,
+            $Run.Score.Score, $Run.Score.Pass, $Run.Score.Fail, $Run.Score.Unknown, $Run.Baseline.Score, $Shown)
         ForEach ($Result in $Run.Results) { Write-Output ("  {0,-8} {1,-8} {2}" -f $Result.id, $Result.status, $Result.value) }
         Write-Output ('selftest inventory: ' + (ConvertTo-Json -InputObject $Run.Payload.inventory -Depth 4 -Compress))
     }

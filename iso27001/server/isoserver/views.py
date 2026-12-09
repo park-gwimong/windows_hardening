@@ -6,17 +6,20 @@ from html import escape as h
 from urllib.parse import quote
 
 from .report import LONG_UPTIME_DAYS, LOW_DISK_PERCENT, STALE_DAYS, parse_time
-from .scoring import Catalog
+from .scoring import Catalog, baseline_level
 
 GRADE_LABEL = {"good": "양호", "warn": "주의", "risk": "위험"}
 STATUS_LABEL = {"pass": "양호", "fail": "조치 필요", "unknown": "확인 불가"}
 SEVERITY_LABEL = {"high": "높음", "medium": "보통", "low": "낮음"}
-TYPE_LABEL = {"auto": "자동 점검", "question": "본인 응답"}
+TYPE_LABEL = {"auto": "자동 점검", "question": "본인 응답", "manual": "담당자 확인"}
+# The vulnerability checklist uses its own wording: 양호 / 취약 / N/A and 상 / 중 / 하.
+BASELINE_STATUS_LABEL = {"pass": "양호", "fail": "취약", "unknown": "확인 필요"}
+BASELINE_SEVERITY_LABEL = {"high": "상", "medium": "중", "low": "하"}
 
 DEMO_NOTICE = ('<p class="demo-notice"><strong>샘플 데이터 모드</strong> 화면에 보이는 PC·사용자·결과는 모두 '
                '임의로 만든 예시이며, 서버를 끄면 사라집니다.</p>')
 
-NAV = (("/", "대시보드"), ("/devices", "PC 목록"), ("/inventory", "자산 목록"), ("/checks", "점검 항목"),
+NAV = (("/", "대시보드"), ("/devices", "PC 목록"), ("/inventory", "자산 목록"), ("/checks", "점검 항목"), ("/baseline", "취약점 점검"),
        ("/report", "보고서"), ("/setup", "배포"))
 
 
@@ -82,6 +85,23 @@ def status_badge(status: str) -> str:
 
 def severity_badge(severity: str) -> str:
     return badge("sev-" + severity, "중요도 " + SEVERITY_LABEL.get(severity, severity))
+
+
+def baseline_status_badge(status: str) -> str:
+    return badge({"pass": "good", "fail": "risk"}.get(status, "none"), BASELINE_STATUS_LABEL.get(status, status))
+
+
+def baseline_severity_badge(severity: str) -> str:
+    return badge("sev-" + severity, "중요도 " + BASELINE_SEVERITY_LABEL.get(severity, severity))
+
+
+def level_text(score) -> str:
+    return "-" if score is None else f"{score}점"
+
+
+def level_badge(score) -> str:
+    label, kind = baseline_level(score)
+    return badge(kind, label) if score is not None else ""
 
 
 def device_link(device: dict) -> str:
@@ -298,6 +318,7 @@ def device_page(device: dict, results: dict, history: list, catalog: Catalog, cs
         f'{_inventory_card(device["inventory"])}'
         '<section class="card"><h2>점검 결과</h2><table><thead><tr><th>결과</th><th>항목</th><th>ISO 통제</th>'
         f'<th>중요도</th></tr></thead><tbody>{rows}</tbody></table></section>'
+        f'{_device_baseline_card(device, catalog)}'
         '<section class="card"><h2>점검 이력</h2><table><thead><tr><th>수신 일시</th><th>등급</th>'
         '<th class="num">점수</th><th class="num">조치 필요</th><th>사용자</th></tr></thead>'
         f'<tbody>{history_rows}</tbody></table></section>'
@@ -309,6 +330,128 @@ def device_page(device: dict, results: dict, history: list, catalog: Catalog, cs
         '<button class="danger">삭제</button></form></section>'
     )
     return layout(device["hostname"] or "PC", body, active="/devices", csrf=csrf)
+
+
+def _area_table(areas: list[dict]) -> str:
+    rows = "".join(
+        f'<tr><td>{h(area["name"])}</td><td class="barcell">{bar(area["score"])}</td>'
+        f'<td class="num">{level_text(area["score"])}</td><td class="num">{area["pass"]}</td>'
+        f'<td class="num">{area["fail"]}</td><td class="num">{area["unknown"]}</td></tr>'
+        for area in areas
+    )
+    return (
+        '<table><thead><tr><th>영역</th><th>보안수준</th><th class="num"></th><th class="num">양호</th>'
+        f'<th class="num">취약</th><th class="num">확인 필요</th></tr></thead><tbody>{rows}</tbody></table>'
+    )
+
+
+def _device_baseline_card(device: dict, catalog: Catalog) -> str:
+    baseline = catalog.baseline
+    if not baseline.items:
+        return ""
+    summary, results = device["baseline"], device["baseline_results"]
+    if not summary["reported"]:
+        return (f'<section class="card"><h2>{h(baseline.name)}</h2><p class="muted">이 PC는 취약점 점검 기준 결과를 '
+                '보내지 않았습니다. 최신 점검 프로그램으로 다시 점검하면 표시됩니다.</p></section>')
+    areas = " · ".join(f'{h(area)} {level_text(summary["areas"][area])}' for area in baseline.areas)
+    rows = []
+    for item in baseline.items.values():
+        result = results.get(item.id)
+        status = baseline_status_badge(result["status"]) if result else badge("none", "결과 없음")
+        detail = f'<div class="muted">{h(item.why)}</div>'
+        if result and result["status"] != "pass":
+            detail += f'<div>조치: {h(item.fix)}</div>'
+        evidence = f'<div class="evidence">{h(result["value"])}</div>' if result and result["value"] else ""
+        rows.append(
+            f'<tr><td>{status}</td><td>{h(item.area)}</td><td><a href="/baseline/{quote(item.id, safe="")}">{h(item.id)}</a></td>'
+            f'<td><strong>{h(item.title)}</strong>{detail}{evidence}</td><td>{baseline_severity_badge(item.severity)}</td></tr>'
+        )
+    return (
+        f'<section class="card"><h2>{h(baseline.name)} {level_badge(summary["score"])}</h2>'
+        f'<div class="kpis">{_kpi("보안수준", level_text(summary["score"]), "100점 기준")}'
+        f'{_kpi("취약", str(summary["fail_count"]) + "개", kind="risk" if summary["fail_count"] else "")}'
+        f'{_kpi("확인 필요", str(summary["unknown_count"]) + "개")}{_kpi("양호", str(summary["pass_count"]) + "개")}</div>'
+        f'<p class="muted">영역별 보안수준: {areas}</p>'
+        '<table><thead><tr><th>결과</th><th>영역</th><th>Code</th><th>점검 항목</th><th>중요도</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></section>'
+    )
+
+
+def _baseline_matrix(overview: dict, catalog: Catalog) -> str:
+    items = list(catalog.baseline.items.values())
+    head = "".join(f'<th class="num" title="{h(item.title)}">{h(item.id)}</th>' for item in items)
+    symbol = {"pass": ("good", "O"), "fail": ("risk", "X"), "unknown": ("none", "?")}
+    rows = "".join(
+        f'<tr><td>{device_link(device)}</td><td>{h(device["employee_id"])} {h(device["person_name"])}</td>'
+        f'<td class="num">{level_text(device["baseline"]["score"])}</td>' + "".join(
+            '<td class="num cell {0}">{1}</td>'.format(
+                *symbol.get(device["baseline_results"].get(item.id, {}).get("status"), ("none", "-")))
+            for item in items
+        ) + "</tr>"
+        for device in overview["devices"]
+    )
+    return (
+        '<p class="muted">O 양호 · X 취약 · ? 확인 필요 · - 결과 없음</p>'
+        '<div class="scroll"><table class="matrix"><thead><tr><th>PC</th><th>사용자</th><th class="num">보안수준</th>'
+        f'{head}</tr></thead><tbody>{rows}</tbody></table></div>'
+    )
+
+
+def baseline_page(overview: dict, catalog: Catalog, csrf: str) -> str:
+    baseline, figures = catalog.baseline, overview["baseline"]
+    title = baseline.name or "취약점 점검"
+    if not figures["device_count"]:
+        empty = _empty_state() if not overview["device_count"] else (
+            '<section class="card"><h2>취약점 점검 기준 결과가 아직 없습니다</h2><p>이 기준의 항목은 최신 점검 프로그램부터 '
+            '점검합니다. <a href="/setup">배포</a> 화면에서 프로그램을 다시 내려받아 배포해 주세요.</p></section>')
+        return layout(title, f"<h1>{h(title)}</h1>" + empty, active="/baseline", csrf=csrf)
+    item_rows = "".join(
+        f'<tr><td>{h(entry["item"].area)}</td><td>{h(entry["id"])}</td>'
+        f'<td><a href="/baseline/{quote(entry["id"], safe="")}">{h(entry["item"].title)}</a>'
+        f'<div class="muted">{h(TYPE_LABEL.get(entry["item"].type, entry["item"].type))}</div></td>'
+        f'<td>{baseline_severity_badge(entry["severity"])}</td>'
+        f'<td class="barcell">{bar(entry["rate"])}</td><td class="num">{percent(entry["rate"])}</td>'
+        f'<td class="num">{entry["pass"]}</td><td class="num">{entry["fail"]}</td><td class="num">{entry["unknown"]}</td></tr>'
+        for entry in figures["checks"].values()
+    )
+    label, _ = baseline_level(figures["average"])
+    kpis = '<div class="kpis">' + "".join((
+        _kpi("점검한 PC", f'{figures["device_count"]}대'),
+        _kpi("평균 보안수준", level_text(figures["average"]), f"100점 기준 · {label}"),
+        _kpi("취약", f'{figures["fail_count"]}건', "PC × 항목", "risk" if figures["fail_count"] else ""),
+        _kpi("확인 필요", f'{figures["unknown_count"]}건', "담당자가 직접 확인할 항목"),
+    )) + "</div>"
+    body = (
+        f'<h1>{h(title)}</h1><div class="filters no-print"><span class="muted">{h(baseline.description)}</span>'
+        f'<a class="right" href="/export/baseline.csv">CSV 내려받기</a></div>{kpis}'
+        f'<section class="card"><h2>영역별 보안수준</h2>{_area_table(figures["areas"])}'
+        '<p class="muted">보안수준 90점 이상 우수 · 80점대 양호 · 70점대 보통 · 60점대 미흡 · 60점 미만 취약. '
+        '"확인 필요"는 점수에서 제외합니다.</p></section>'
+        '<section class="card"><h2>항목별 현황</h2><table><thead><tr><th>영역</th><th>Code</th><th>점검 항목</th>'
+        '<th>중요도</th><th>양호율</th><th class="num"></th><th class="num">양호</th><th class="num">취약</th>'
+        f'<th class="num">확인 필요</th></tr></thead><tbody>{item_rows}</tbody></table></section>'
+        f'<section class="card"><h2>PC별 결과</h2>{_baseline_matrix(overview, catalog)}</section>'
+    )
+    return layout(title, body, active="/baseline", csrf=csrf)
+
+
+def baseline_check_page(entry: dict, csrf: str) -> str:
+    item = entry["item"]
+    about = (
+        f'<dl class="facts"><dt>영역</dt><dd>{h(item.area)}</dd>'
+        f'<dt>확인 방식</dt><dd>{h(TYPE_LABEL.get(item.type, item.type))}</dd>'
+        f'<dt>판단 기준</dt><dd>{h(item.why)}</dd><dt>조치 방법</dt><dd>{h(item.fix)}</dd></dl>'
+    )
+    body = (
+        '<p class="no-print"><a href="/baseline">&larr; 취약점 점검</a></p>'
+        f'<h1>{h(item.id)} {h(item.title)} {baseline_severity_badge(item.severity)}</h1>'
+        f'<div class="kpis">{_kpi("양호율", percent(entry["rate"]))}{_kpi("양호", str(entry["pass"]) + "대")}'
+        f'{_kpi("취약", str(entry["fail"]) + "대", kind="risk" if entry["fail"] else "")}'
+        f'{_kpi("확인 필요", str(entry["unknown"]) + "대")}</div>'
+        f'<section class="card"><h2>항목 설명</h2>{about}</section>'
+        f'<section class="card"><h2>취약한 PC</h2>{_device_table(entry["failed_devices"])}</section>'
+    )
+    return layout(f"{item.id} {item.title}", body, active="/baseline", csrf=csrf)
 
 
 def _inventory_card(inventory: dict) -> str:
@@ -418,6 +561,20 @@ def check_page(entry: dict, catalog: Catalog, csrf: str) -> str:
     return layout(title, body, active="/checks", csrf=csrf)
 
 
+def _report_baseline_section(overview: dict, catalog: Catalog) -> str:
+    figures = overview["baseline"]
+    heading = f'<section class="card"><h2>6. {h(catalog.baseline.name or "취약점 점검 기준")}</h2>'
+    if not figures["device_count"]:
+        return heading + '<p class="muted">이 기준으로 점검한 PC가 아직 없습니다.</p></section>'
+    label, _ = baseline_level(figures["average"])
+    return (
+        f'{heading}<p>{figures["device_count"]}대의 평균 보안수준은 <strong>{level_text(figures["average"])}</strong>'
+        f'({h(label)})이며, 취약 {figures["fail_count"]}건, 확인 필요 {figures["unknown_count"]}건입니다. '
+        'ISO 27001 점수와는 따로 계산합니다.</p>'
+        f'{_area_table(figures["areas"])}{_baseline_matrix(overview, catalog)}</section>'
+    )
+
+
 def report_page(overview: dict, catalog: Catalog, csrf: str) -> str:
     if not overview["device_count"]:
         return layout("보고서", "<h1>보고서</h1>" + _empty_state(), active="/report", csrf=csrf)
@@ -453,12 +610,15 @@ def report_page(overview: dict, catalog: Catalog, csrf: str) -> str:
         '<div class="scroll"><table class="matrix"><thead><tr><th>PC</th><th>사용자</th><th>등급</th>'
         f'{matrix_head}</tr></thead><tbody>{matrix_rows}</tbody></table></div>'
         f'<ul class="legend">{legend}</ul></section>'
-        '<section class="card"><h2>6. 이 보고서의 한계</h2><ul>'
+        f'{_report_baseline_section(overview, catalog)}'
+        '<section class="card"><h2>7. 이 보고서의 한계</h2><ul>'
         '<li>이 점검은 ISO 27001 부속서 A 통제 중 개인 PC에서 확인할 수 있는 기초 항목만 다룹니다. '
         '인증 심사를 대신하거나 인증 적합성을 보증하지 않습니다.</li>'
         '<li>"본인 응답" 항목은 사용자가 직접 답한 내용이며 사실 여부를 따로 검증하지 않았습니다.</li>'
         '<li>"확인 불가"는 권한이나 환경 문제로 자동 확인하지 못한 항목으로, 준수율 계산에서 제외했습니다. '
         'IT 담당자의 확인이 필요합니다.</li>'
+        '<li>취약점 점검 기준의 "해킹 방지" 항목은 정해진 규칙으로 의심 징후만 찾습니다. 악성 여부의 최종 판단과 '
+        '"확인 필요" 항목은 보안 담당자의 확인이 필요합니다.</li>'
         '<li>각 PC의 가장 최근 점검 결과만 반영했습니다.</li></ul></section>'
     )
     return layout("보고서", body, active="/report", csrf=csrf)
@@ -482,7 +642,7 @@ def setup_page(server_url: str, token: str, insecure: bool, csrf: str) -> str:
         '<section class="card"><h2>2. 직원에게 안내할 내용</h2><ol>'
         '<li>받은 폴더에서 <strong>Start-Check.cmd</strong>를 더블클릭합니다.</li>'
         '<li>사번과 이름을 입력하고, 질문에 답한 뒤 [점검 시작]을 누릅니다.</li>'
-        '<li>약 1분 뒤 결과와 조치 방법이 화면에 나오고, 결과와 PC 사양 정보는 자동으로 이 서버에 전송됩니다.</li></ol>'
+        '<li>1~2분 뒤 결과와 조치 방법이 화면에 나오고, 결과와 PC 사양 정보는 자동으로 이 서버에 전송됩니다.</li></ol>'
         '<p class="muted">점검 프로그램은 설정을 바꾸지 않으며 관리자 권한이 필요 없습니다. '
         '"Windows의 PC 보호" 창이 뜨면 [추가 정보] &gt; [실행]을 누르도록 안내해 주세요.</p></section>'
         '<section class="card"><h2>3. IT 담당자용: 화면 없이 실행</h2>'

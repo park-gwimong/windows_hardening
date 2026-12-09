@@ -6,7 +6,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from .db import Database
-from .scoring import SEVERITY_WEIGHT, Catalog
+from .scoring import SEVERITY_WEIGHT, Catalog, score_baseline
 
 STALE_DAYS = 30
 LONG_UPTIME_DAYS = 30
@@ -65,13 +65,27 @@ def build_overview(database: Database, catalog: Catalog, now: datetime | None = 
         received = parse_time(device["received_at"])
         device["stale"] = received is None or now - received > timedelta(days=STALE_DAYS)
         device["results"] = {}
+        device["baseline_results"] = {}
         device["inventory"] = describe_inventory(device.get("inventory_json", ""), now)
 
     checks: dict[str, dict] = {}
     for item in catalog.items.values():
         checks[item.id] = {"id": item.id, "item": item, "pass": 0, "fail": 0, "unknown": 0, "failed_devices": []}
+    baseline = catalog.baseline
+    baseline_checks = {
+        item.id: {"id": item.id, "item": item, "pass": 0, "fail": 0, "unknown": 0, "failed_devices": []}
+        for item in baseline.items.values()
+    }
     for row in database.latest_results():
         device = by_device[row["device_id"]]
+        if row["check_id"] in baseline_checks:
+            # The vulnerability checklist is a separate standard: kept out of the ISO figures below.
+            device["baseline_results"][row["check_id"]] = {"status": row["status"], "value": row["value"]}
+            entry = baseline_checks[row["check_id"]]
+            entry[row["status"]] += 1
+            if row["status"] == "fail":
+                entry["failed_devices"].append(device)
+            continue
         device["results"][row["check_id"]] = {"status": row["status"], "value": row["value"]}
         entry = checks.setdefault(
             row["check_id"],
@@ -109,6 +123,34 @@ def build_overview(database: Database, catalog: Catalog, now: datetime | None = 
     for department in departments.values():
         department["average"] = round(department["score_sum"] / department["count"])
 
+    for device in devices:
+        device["baseline"] = score_baseline(
+            {check_id: result["status"] for check_id, result in device["baseline_results"].items()}, baseline)
+    for entry in baseline_checks.values():
+        entry["rate"] = rate(entry["pass"], entry["fail"])
+        entry["severity"] = entry["item"].severity
+    scored = [device["baseline"] for device in devices if device["baseline"]["score"] is not None]
+
+    def average(values: list) -> int | None:
+        values = [value for value in values if value is not None]
+        return round(sum(values) / len(values)) if values else None
+
+    baseline_overview = {
+        "checks": baseline_checks,
+        "device_count": sum(1 for device in devices if device["baseline"]["reported"]),
+        "average": average([summary["score"] for summary in scored]),
+        # Per area: the mean of the PCs' area levels, as the checklist's summary sheet does.
+        "areas": [
+            {"name": area, "score": average([summary["areas"][area] for summary in scored]),
+             "pass": sum(e["pass"] for e in baseline_checks.values() if e["item"].area == area),
+             "fail": sum(e["fail"] for e in baseline_checks.values() if e["item"].area == area),
+             "unknown": sum(e["unknown"] for e in baseline_checks.values() if e["item"].area == area)}
+            for area in baseline.areas
+        ],
+        "fail_count": sum(entry["fail"] for entry in baseline_checks.values()),
+        "unknown_count": sum(entry["unknown"] for entry in baseline_checks.values()),
+    }
+
     grade_counts = {grade: sum(1 for device in devices if device["grade"] == grade) for grade in GRADES}
     # Priority: what hurts most first - severity, then how many PCs are affected.
     priorities = sorted(
@@ -128,5 +170,6 @@ def build_overview(database: Database, catalog: Catalog, now: datetime | None = 
         "controls": sorted(controls.values(), key=lambda control: control_sort_key(control["id"])),
         "departments": sorted(departments.values(), key=lambda department: department["name"]),
         "priorities": priorities,
+        "baseline": baseline_overview,
         "overall_rate": rate(sum(e["pass"] for e in checks.values()), sum(e["fail"] for e in checks.values())),
     }

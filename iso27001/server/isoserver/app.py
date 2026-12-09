@@ -39,7 +39,7 @@ PACKAGE_README = (
     "PC 보안 점검 (ISO 27001 기초)\r\n\r\n"
     "1. Start-Check.cmd 를 더블클릭합니다.\r\n"
     "2. 사번과 이름을 입력하고 질문에 답한 뒤 [점검 시작]을 누릅니다.\r\n"
-    "3. 약 1분 뒤 결과와 조치 방법이 나오고, 결과와 PC 사양 정보는 회사 보안 담당 서버로 자동 전송됩니다.\r\n\r\n"
+    "3. 1~2분 뒤 결과와 조치 방법이 나오고, 결과와 PC 사양 정보는 회사 보안 담당 서버로 자동 전송됩니다.\r\n\r\n"
     "이 프로그램은 PC 설정을 바꾸지 않으며 관리자 권한이 필요 없습니다.\r\n"
     "이 폴더의 파일을 지우거나 이름을 바꾸지 마세요.\r\n"
 )
@@ -388,6 +388,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._csv("devices.csv", *self._devices_csv(overview))
         if path == "/export/results.csv":
             return self._csv("results.csv", *self._results_csv(overview))
+        if path == "/baseline":
+            return self._html(views.baseline_page(overview, app.catalog, csrf))
+        if path == "/export/baseline.csv":
+            return self._csv("baseline.csv", *self._baseline_csv(overview))
 
         match = re.fullmatch(r"/devices/([^/]+)", path)
         if match:
@@ -398,6 +402,9 @@ class Handler(BaseHTTPRequestHandler):
         match = re.fullmatch(r"/checks/([^/]+)", path)
         if match and match.group(1) in overview["checks"]:
             return self._html(views.check_page(overview["checks"][match.group(1)], app.catalog, csrf))
+        match = re.fullmatch(r"/baseline/([^/]+)", path)
+        if match and match.group(1) in overview["baseline"]["checks"]:
+            return self._html(views.baseline_check_page(overview["baseline"]["checks"][match.group(1)], csrf))
         return self._not_found()
 
     def _csv(self, name: str, header: list[str], rows: list[list]) -> None:
@@ -447,6 +454,25 @@ class Handler(BaseHTTPRequestHandler):
                              views.SEVERITY_LABEL[catalog.severity(check_id)],
                              views.STATUS_LABEL.get(result["status"], result["status"]), result["value"],
                              device["received_at"]])
+        return header, rows
+
+    def _baseline_csv(self, overview: dict) -> tuple[list[str], list[list]]:
+        """One row per PC and checklist item, in the checklist's order and wording."""
+        baseline = self.app.catalog.baseline
+        header = ["PC 이름", "사번", "사용자", "부서", "보안수준", "영역", "Code", "점검 항목", "중요도", "가중치",
+                  "점검 결과", "설정 현황", "조치 방법", "마지막 점검(UTC)"]
+        rows = []
+        for device in overview["devices"]:
+            if not device["baseline"]["reported"]:
+                continue
+            for item in baseline.items.values():
+                result = device["baseline_results"].get(item.id, {})
+                score = device["baseline"]["score"]
+                rows.append([device["hostname"], device["employee_id"], device["person_name"], device["department"],
+                             "" if score is None else score, item.area, item.id, item.title,
+                             views.BASELINE_SEVERITY_LABEL[item.severity], baseline.weights[item.severity],
+                             views.BASELINE_STATUS_LABEL.get(result.get("status"), "결과 없음"), result.get("value", ""),
+                             item.fix, device["received_at"]])
         return header, rows
 
 

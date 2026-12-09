@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0",
+  "version": "1.1.0",
   "standard": "ISO/IEC 27001:2022 Annex A",
   "params": {
     "maxSignatureAgeDays": 7,
@@ -26,6 +26,191 @@
     "A.8.19": "운영 시스템의 소프트웨어 설치",
     "A.8.20": "네트워크 보안",
     "A.8.24": "암호화 사용"
+  },
+  "baseline": {
+    "name": "Windows PC 취약점 점검 기준",
+    "description": "PC-01~19, H-01~09 (28개 항목). 양호 1점, 취약 0점에 중요도 가중치를 곱해 100점 기준 보안수준을 냅니다.",
+    "weights": { "high": 10, "medium": 8, "low": 6 },
+    "areas": ["계정 관리", "서비스 관리", "패치 관리", "보안 관리", "해킹 방지"],
+    "params": {
+      "maxPasswordAgeDays": 90,
+      "minPasswordLength": 8,
+      "maxScreenSaverSeconds": 600,
+      "unnecessaryServices": ["Alerter", "ClipSrv", "Messenger", "SimpTcp", "TlntSvr", "FTPSVC", "MSFTPSVC", "RemoteRegistry", "SNMP"],
+      "messengerPatterns": ["Windows Messenger", "MSN Messenger", "Windows Live Messenger", "NateOn", "네이트온", "KakaoTalk", "카카오톡", "Telegram", "WeChat"],
+      "harmfulProgramPatterns": ["uTorrent", "BitTorrent", "qBittorrent", "eMule", "Cheat Engine", "KMSpico", "KMSAuto", "Cain & Abel", "keylogger"]
+    },
+    "items": [
+      {
+        "id": "PC-01", "area": "계정 관리", "severity": "high", "type": "auto",
+        "title": "패스워드의 주기적 변경",
+        "why": "양호: 최대 암호 사용 기간이 90일 이하로 설정된 경우. 취약: '제한 없음'이거나 90일을 넘는 경우.",
+        "fix": "[로컬 보안 정책] > [계정 정책] > [암호 정책]에서 최대 암호 사용 기간을 90일 이하로 설정합니다."
+      },
+      {
+        "id": "PC-02", "area": "계정 관리", "severity": "high", "type": "auto",
+        "title": "패스워드 정책이 해당 기관의 보안 정책에 적합하게 설정",
+        "why": "양호: 최소 암호 길이가 8자 이상으로 설정된 경우. 취약: 암호를 쓰지 않거나 짧은 암호를 허용하는 경우.",
+        "fix": "[로컬 보안 정책] > [계정 정책] > [암호 정책]에서 최소 암호 길이를 8자 이상으로, '암호는 복잡성을 만족해야 함'을 '사용'으로 설정합니다."
+      },
+      {
+        "id": "PC-15", "area": "계정 관리", "severity": "medium", "type": "auto",
+        "title": "복구 콘솔에서 자동 로그온을 금지하도록 설정",
+        "why": "양호: '복구 콘솔: 자동 관리 로그온 허용'이 '사용 안 함'인 경우. 취약: '사용'인 경우.",
+        "fix": "[로컬 보안 정책] > [로컬 정책] > [보안 옵션]에서 '복구 콘솔: 자동 관리 로그온 허용'을 '사용 안 함'으로 설정합니다."
+      },
+      {
+        "id": "PC-03", "area": "서비스 관리", "severity": "high", "type": "auto",
+        "title": "공유 폴더 제거",
+        "why": "양호: 불필요한 공유 폴더(기본 공유 C$, D$, ADMIN$ 포함)가 없는 경우. 취약: 공유 폴더가 있는 경우. IPC$와 프린터 공유는 제외합니다.",
+        "fix": "필요 없는 공유 폴더를 삭제하고, 필요한 공유에는 접근 권한과 암호를 설정합니다. 기본 공유는 레지스트리 HKLM\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters의 AutoShareWks 값을 0으로 만들어 다시 생기지 않게 합니다."
+      },
+      {
+        "id": "PC-04", "area": "서비스 관리", "severity": "high", "type": "auto",
+        "title": "불필요한 서비스 제거",
+        "why": "양호: 일반적으로 불필요한 서비스(Alerter, Clipbook, Messenger, Simple TCP/IP, Telnet, FTP, Remote Registry, SNMP 등)가 중지된 경우. 취약: 구동 중인 경우.",
+        "fix": "[서비스](services.msc)에서 해당 서비스를 중지하고 시작 유형을 '사용 안 함'으로 바꿉니다."
+      },
+      {
+        "id": "PC-05", "area": "서비스 관리", "severity": "high", "type": "auto",
+        "title": "Windows Messenger 등 상용 메신저의 사용 금지",
+        "why": "양호: Windows Messenger나 상용 메신저가 설치되어 있지 않은 경우. 취약: 설치되어 있는 경우.",
+        "fix": "[설정] > [앱]에서 상용 메신저를 제거합니다. 업무상 허용된 메신저라면 보안 담당자가 점검 목록(messengerPatterns)에서 제외합니다."
+      },
+      {
+        "id": "PC-16", "area": "서비스 관리", "severity": "medium", "type": "auto",
+        "title": "파일 시스템이 NTFS 포맷으로 설정",
+        "why": "양호: 모든 디스크 볼륨의 파일 시스템이 NTFS인 경우. 취약: FAT 계열 볼륨이 있는 경우.",
+        "fix": "자료를 백업한 뒤 명령 프롬프트(관리자)에서 'convert 드라이브: /fs:ntfs'로 NTFS로 변환합니다."
+      },
+      {
+        "id": "PC-17", "area": "서비스 관리", "severity": "medium", "type": "auto",
+        "title": "다른 OS로 멀티 부팅이 가능하지 않도록 설정",
+        "why": "양호: PC에 하나의 OS만 설치된 경우. 취약: 2개 이상의 OS가 설치된 경우. 부팅 구성은 관리자 권한으로 실행했을 때만 확정할 수 있습니다.",
+        "fix": "하나의 OS만 남기고 나머지를 제거한 뒤, [시스템 구성](msconfig) > [부팅]에서 쓰지 않는 부팅 항목을 삭제합니다."
+      },
+      {
+        "id": "PC-18", "area": "서비스 관리", "severity": "low", "type": "auto",
+        "title": "브라우저 종료 시 임시 인터넷 파일 폴더의 내용을 삭제하도록 설정",
+        "why": "양호: '브라우저를 닫을 때 임시 인터넷 파일 폴더 비우기'가 '사용'인 경우. 취약: 그렇지 않은 경우.",
+        "fix": "[인터넷 옵션] > [고급] > [보안]에서 '브라우저를 닫을 때 임시 인터넷 파일 폴더 비우기'를 선택합니다."
+      },
+      {
+        "id": "PC-06", "area": "패치 관리", "severity": "high", "type": "auto", "from": ["UPD-01", "UPD-02"],
+        "title": "HOT FIX 등 최신 보안 패치 적용",
+        "why": "양호: 최신 보안 패치가 설치되어 있고 자동 업데이트가 켜져 있는 경우. 취약: 최근 패치가 없거나 자동 업데이트가 꺼진 경우.",
+        "fix": "[설정] > [Windows 업데이트]에서 업데이트를 모두 설치하고 자동 업데이트를 켭니다."
+      },
+      {
+        "id": "PC-07", "area": "패치 관리", "severity": "high", "type": "auto", "from": ["OS-01"],
+        "title": "최신 서비스팩 적용",
+        "why": "양호: 지원 중인 최신 Windows 버전(기능 업데이트)을 쓰는 경우. 취약: 지원이 끝난 버전을 쓰는 경우.",
+        "fix": "[설정] > [Windows 업데이트]에서 최신 기능 업데이트를 설치합니다."
+      },
+      {
+        "id": "PC-08", "area": "패치 관리", "severity": "high", "type": "question",
+        "title": "MS-Office, 한글, 어도비 아크로뱃 등 응용 프로그램의 최신 보안 패치 적용",
+        "question": "MS Office, 한글, Adobe Acrobat 같은 업무용 프로그램을 정품으로 쓰고, 최신 업데이트를 적용하고 있나요?",
+        "why": "양호: 설치된 응용 프로그램에 최신 패치가 적용된 경우. 취약: 적용되지 않은 경우. 사용자 응답으로 확인합니다.",
+        "fix": "각 프로그램의 업데이트 기능(Office: [파일] > [계정] > [업데이트 옵션], 한글: [도움말] > [업데이트], Acrobat: [도움말] > [업데이트 확인])으로 최신 버전을 설치합니다."
+      },
+      {
+        "id": "PC-09", "area": "보안 관리", "severity": "high", "type": "auto", "from": ["AV-02"],
+        "title": "바이러스 백신 프로그램 설치 및 주기적 업데이트",
+        "why": "양호: 백신이 설치되어 있고 최신 업데이트가 적용된 경우. 취약: 백신이 없거나 업데이트가 오래된 경우.",
+        "fix": "백신을 설치하고 엔진·정의 파일을 최신으로 업데이트합니다."
+      },
+      {
+        "id": "PC-10", "area": "보안 관리", "severity": "high", "type": "auto", "from": ["AV-01"],
+        "title": "백신 프로그램의 실시간 감시 기능 활성화",
+        "why": "양호: 백신의 실시간 감시가 켜져 있는 경우. 취약: 백신이 없거나 실시간 감시가 꺼진 경우.",
+        "fix": "백신의 실시간 감시(실시간 보호) 기능을 켭니다."
+      },
+      {
+        "id": "PC-11", "area": "보안 관리", "severity": "high", "type": "auto", "from": ["FW-01"],
+        "title": "OS에서 제공하는 침입 차단 기능 활성화",
+        "why": "양호: Windows 방화벽이 '사용'이거나 다른 방화벽을 쓰는 경우. 취약: 방화벽을 쓰지 않는 경우.",
+        "fix": "'Windows 보안' > [방화벽 및 네트워크 보호]에서 도메인/개인/공용 네트워크의 방화벽을 모두 켭니다."
+      },
+      {
+        "id": "PC-12", "area": "보안 관리", "severity": "high", "type": "auto",
+        "title": "화면 보호기 대기 시간 5~10분 설정 및 재시작 시 암호로 보호",
+        "why": "양호: 화면 보호기 대기 시간이 10분 이하이고 '다시 시작할 때 로그온 화면 표시'가 설정된 경우. 취약: 대기 시간이 10분을 넘거나 암호 보호가 없는 경우.",
+        "fix": "[설정] > [개인 설정] > [잠금 화면] > [화면 보호기]에서 대기 시간을 10분 이하로 하고 '다시 시작할 때 로그온 화면 표시'를 선택합니다."
+      },
+      {
+        "id": "PC-13", "area": "보안 관리", "severity": "high", "type": "auto", "from": ["USB-01"],
+        "title": "CD, DVD, USB 메모리 등 미디어의 자동 실행 방지",
+        "why": "양호: 이동식 미디어가 자동 실행되지 않는 경우. 취약: 자동 실행되는 경우.",
+        "fix": "[설정] > [Bluetooth 및 장치] > [자동 실행]에서 자동 실행을 끄거나, 그룹 정책 '자동 실행 끄기'를 '모든 드라이브'로 설정합니다."
+      },
+      {
+        "id": "PC-14", "area": "보안 관리", "severity": "high", "type": "auto",
+        "title": "PC 내부의 미사용(3개월) ActiveX 제거",
+        "why": "양호: 설치된 ActiveX 컨트롤이 없거나 주기적으로 정리하는 경우. 취약: 'Downloaded Program Files' 폴더에 ActiveX 파일이 남아 있는 경우.",
+        "fix": "[인터넷 옵션] > [일반] > [검색 기록 설정] > [개체 보기]에서, 또는 C:\\Windows\\Downloaded Program Files 폴더에서 쓰지 않는 ActiveX를 삭제합니다."
+      },
+      {
+        "id": "PC-19", "area": "보안 관리", "severity": "medium", "type": "auto",
+        "title": "원격 지원을 금지하도록 정책 설정",
+        "why": "양호: 원격 지원이 '사용 안 함'인 경우. 취약: '사용'인 경우.",
+        "fix": "[시스템 속성] > [원격]에서 '이 컴퓨터에 대한 원격 지원 연결 허용'을 해제합니다."
+      },
+      {
+        "id": "H-01", "area": "해킹 방지", "severity": "high", "type": "auto",
+        "title": "악성 및 유해 기능 자동 실행 라이브러리 값 확인",
+        "why": "양호: LoadAppInit_DLLs 값이 0인 경우. 취약: 0이 아닌 경우.",
+        "fix": "레지스트리 HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows의 LoadAppInit_DLLs 값을 0으로 설정합니다."
+      },
+      {
+        "id": "H-02", "area": "해킹 방지", "severity": "high", "type": "auto",
+        "title": "악성 및 유해 가능 서비스 제거",
+        "why": "양호: 의심되는 서비스가 없는 경우. 취약: 실행 파일이 사용자 폴더나 임시 폴더에 있는 서비스가 등록된 경우. 발견되면 악성 여부를 담당자가 판단합니다.",
+        "fix": "해당 서비스가 어떤 프로그램인지 확인하고, 악성·유해 서비스로 판단되면 제거합니다."
+      },
+      {
+        "id": "H-03", "area": "해킹 방지", "severity": "high", "type": "auto",
+        "title": "초기화 대상 프로세스 자동 실행 레지스트리 확인",
+        "why": "양호: 실행 파일(.exe) 연결 레지스트리가 Windows 기본값(exefile, \"%1\" %*)인 경우. 취약: 다른 프로그램을 거쳐 실행되도록 바뀐 경우.",
+        "fix": "HKCR\\.exe와 HKCR\\exefile\\shell\\open\\command의 값을 기본값으로 되돌리고, HKCU\\Software\\Classes 아래의 같은 키를 삭제합니다."
+      },
+      {
+        "id": "H-04", "area": "해킹 방지", "severity": "high", "type": "manual",
+        "title": "악성 및 유해 가능 파일 및 폴더 제거",
+        "why": "양호: 의심되는 악성·유해 파일 및 폴더가 없는 경우. 취약: 있는 경우. 자동으로 판정할 수 없어 담당자가 백신 정밀 검사 결과로 확인합니다.",
+        "fix": "백신으로 전체(정밀) 검사를 실행하고, 악성·유해 파일로 판단되는 파일을 제거합니다."
+      },
+      {
+        "id": "H-05", "area": "해킹 방지", "severity": "high", "type": "auto",
+        "title": "악성 및 유해 가능 <HKCR, HKCU, HKLM, HKU> 레지스트리 제거",
+        "why": "양호: 프로그램 실행을 가로채는 레지스트리(Image File Execution Options의 Debugger)가 없는 경우. 취약: 있는 경우. 발견되면 악성 여부를 담당자가 판단합니다.",
+        "fix": "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options 아래에서 의도하지 않은 Debugger 값을 삭제합니다."
+      },
+      {
+        "id": "H-06", "area": "해킹 방지", "severity": "high", "type": "auto",
+        "title": "초기화 대상 서비스 및 레지스트리 확인",
+        "why": "양호: 로그온 시 실행되는 Winlogon의 Shell, Userinit 값이 Windows 기본값인 경우. 취약: 다른 값으로 바뀐 경우.",
+        "fix": "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon의 Shell을 explorer.exe로, Userinit을 C:\\Windows\\system32\\userinit.exe, 로 되돌리고 HKCU의 같은 값은 삭제합니다."
+      },
+      {
+        "id": "H-07", "area": "해킹 방지", "severity": "high", "type": "auto",
+        "title": "악성 및 유해 가능 프로그램 설치 정보 레지스트리 제거",
+        "why": "양호: 유해 가능 프로그램(P2P, 불법 인증 도구, 해킹 도구 등)의 설치 정보가 없는 경우. 취약: 있는 경우.",
+        "fix": "[설정] > [앱]에서 해당 프로그램을 제거합니다. 점검 대상 이름은 보안 담당자가 목록(harmfulProgramPatterns)에서 관리합니다."
+      },
+      {
+        "id": "H-08", "area": "해킹 방지", "severity": "high", "type": "auto",
+        "title": "윈도우 시작 프로그램",
+        "why": "양호: 시작 프로그램에 의심되는 항목이 없는 경우. 취약: 임시 폴더의 파일이나 스크립트 실행기(wscript, mshta, powershell 등)로 시작되는 항목이 있는 경우.",
+        "fix": "[작업 관리자] > [시작 앱]과 레지스트리 Run 키에서 해당 항목을 확인하고, 악성·유해로 판단되면 제거합니다."
+      },
+      {
+        "id": "H-09", "area": "해킹 방지", "severity": "high", "type": "auto",
+        "title": "서명되지 않은 프로세스 확인",
+        "why": "양호: 실행 중인 프로세스가 모두 서명되어 있는 경우. 취약: 서명 없는 프로세스가 임시 폴더에서 실행 중인 경우. 그 밖의 서명 없는 프로세스는 담당자 확인이 필요합니다.",
+        "fix": "서명 없는 프로세스가 어떤 프로그램인지 확인하고, 악성·유해로 판단되면 종료한 뒤 파일을 제거합니다."
+      }
+    ]
   },
   "checks": [
     {

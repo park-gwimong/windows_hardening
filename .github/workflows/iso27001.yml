@@ -92,7 +92,14 @@ jobs:
               print(row)
           assert [row[0] for row in rows] == ["CI Silent", "CI Window"], rows
           silent, window = (db.execute("SELECT COUNT(*) FROM results r JOIN submissions s ON s.id = r.submission_id WHERE s.person_name = ?", (name,)).fetchone()[0] for name in ("CI Silent", "CI Window"))
-          assert (silent, window) == (18, 28), (silent, window)   # automatic checks only / plus the 10 questions
+          # automatic: 18 ISO checks + 27 checklist items; the window adds 10 ISO questions + 1 checklist question
+          assert (silent, window) == (45, 56), (silent, window)
+          checklist = db.execute("SELECT r.check_id, r.status, r.value FROM results r JOIN submissions s ON s.id = r.submission_id "
+                                 "WHERE s.person_name = 'CI Silent' AND (r.check_id LIKE 'PC-%' OR r.check_id LIKE 'H-%') ORDER BY r.check_id").fetchall()
+          for row in checklist:
+              print(row)
+          decided = sum(1 for row in checklist if row[1] != "unknown")
+          assert decided >= 15, f"too few checklist items could be decided on a real Windows machine: {decided}"
           for employee, text in db.execute("SELECT employee_id, inventory_json FROM submissions ORDER BY id"):
               inventory = json.loads(text)
               print(employee, json.dumps(inventory, ensure_ascii=False))

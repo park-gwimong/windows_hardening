@@ -265,3 +265,215 @@ Describe 'Payload and delivery' {
         $Text.Contains([String]$Item.fix) | Should Be $true
     }
 }
+
+# ------------------------------------------------------------------------------------------
+# Vulnerability checklist (catalog 'baseline': PC-xx / H-xx)
+# ------------------------------------------------------------------------------------------
+Function New-GoodBaselineFacts {
+    $Facts = New-GoodFacts
+    $Facts.PasswordPolicy = @{ MinLength = 8; LockoutThreshold = 10; MaxAgeDays = 42 }
+    $Facts.RecoveryConsoleAutoLogon = $false
+    $Facts.Shares = @{ Names = @(); Source = 'live' }
+    $Facts.RunningServices = @{ Names = @('Dhcp', 'Dnscache', 'Spooler') }
+    $Facts.InstalledPrograms = @{ Names = @('Microsoft Office', 'Command Line Tools', 'Hancom Office') }
+    $Facts.Volumes = @{ Items = @(@{ Name = 'C:'; FileSystem = 'NTFS' }, @{ Name = 'D:'; FileSystem = 'NTFS' }) }
+    $Facts.BootEntryCount = 1
+    $Facts.OtherWindowsVolumes = @{ Names = @() }
+    $Facts.IeCachePersistent = 0
+    $Facts.ActiveXFiles = @{ Names = @() }
+    $Facts.RemoteAssistanceEnabled = $false
+    $Facts.AppInit = @{ Load = 0; Dlls = @() }
+    $Facts.ExeAssociation = @{ Extension = 'exefile'; Command = '"%1" %*'; UserExtension = ''; UserCommand = '' }
+    $Facts.Services = @{ Items = @(@{ Name = 'Spooler'; Path = 'C:\Windows\System32\spoolsv.exe' },
+            @{ Name = 'Vendor'; Path = '"C:\Program Files\Vendor\svc.exe" -k' }) }
+    $Facts.IfeoDebuggers = @{ Names = @() }
+    $Facts.Winlogon = @{ Shell = 'explorer.exe'; Userinit = 'C:\Windows\system32\userinit.exe,'; UserShell = '' }
+    $Facts.StartupEntries = @{ Items = @(@{ Name = 'SecurityHealth'; Command = '%windir%\system32\SecurityHealthSystray.exe' },
+            @{ Name = 'Vendor'; Command = '"C:\Program Files\PowerShell Tools\agent.exe" /start' }) }
+    $Facts.UnsignedProcesses = @{ Checked = 12; Paths = @() }
+    Return $Facts
+}
+
+Function Get-BaselineResults {
+    Param ([Hashtable] $Facts)
+    $Iso = @(Test-IsoFacts -Facts $Facts -Params $Catalog.params -Now $Now)
+    Return @(Test-IsoBaselineFacts -Facts $Facts -Catalog $Catalog -IsoResults $Iso)
+}
+
+Describe 'Test-IsoBaselineFacts' {
+    It 'returns one result for every checklist item that is not a question' {
+        $Results = Get-BaselineResults (New-GoodBaselineFacts)
+        $Expected = @($Catalog.baseline.items | Where-Object { $_.type -ne 'question' } | ForEach-Object { $_.id } | Sort-Object)
+        (@($Results | ForEach-Object { $_.id } | Sort-Object) -join ',') | Should Be ($Expected -join ',')
+    }
+
+    It 'passes every automatic item on a well-kept PC and leaves manual items for review' {
+        $Results = Get-BaselineResults (New-GoodBaselineFacts)
+        $Manual = @($Catalog.baseline.items | Where-Object { $_.type -eq 'manual' } | ForEach-Object { $_.id })
+        ForEach ($Result in $Results) {
+            $Wanted = 'pass'
+            If ($Manual -contains $Result.id) { $Wanted = 'unknown' }
+            "$($Result.id)=$($Result.status)" | Should Be "$($Result.id)=$Wanted"
+        }
+    }
+
+    It 'reports unknown, never pass or fail, when nothing could be collected' {
+        $Results = @(Test-IsoBaselineFacts -Facts @{} -Catalog $Catalog -IsoResults @())
+        $Results.Count | Should BeGreaterThan 20
+        @($Results | Where-Object { $_.status -ne 'unknown' }).Count | Should Be 0
+    }
+
+    It 'takes derived items from the ISO checks they name' {
+        $Facts = New-GoodBaselineFacts
+        $Facts.AutoUpdateDisabled = $true                 # UPD-02 fails -> PC-06 fails
+        $Facts.AutoPlayDisabled = $false                  # USB-01 fails -> PC-13 fails
+        $Facts.Os.ProductType = 3                         # OS-01 unknown -> PC-07 unknown
+        $Results = Get-BaselineResults $Facts
+        Get-Status $Results 'PC-06' | Should Be 'fail'
+        Get-Status $Results 'PC-13' | Should Be 'fail'
+        Get-Status $Results 'PC-07' | Should Be 'unknown'
+        Get-Status $Results 'PC-11' | Should Be 'pass'
+    }
+
+    It 'fails account, service and media settings that break the criteria' {
+        $Facts = New-GoodBaselineFacts
+        $Facts.PasswordPolicy = @{ MinLength = 0; LockoutThreshold = 0; MaxAgeDays = -1 }
+        $Facts.RecoveryConsoleAutoLogon = $true
+        $Facts.Shares = @{ Names = @('C$', 'ADMIN$', 'scan'); Source = 'live' }
+        $Facts.RunningServices = @{ Names = @('Dhcp', 'remoteregistry') }
+        $Facts.InstalledPrograms = @{ Names = @('KakaoTalk', 'qBittorrent 4.6') }
+        $Facts.Volumes = @{ Items = @(@{ Name = 'C:'; FileSystem = 'NTFS' }, @{ Name = 'E:'; FileSystem = 'FAT32' }) }
+        $Facts.BootEntryCount = 2
+        $Facts.IeCachePersistent = -1
+        $Facts.ScreenSaver = @{ Active = $true; Secure = $true; Timeout = 900 }
+        $Facts.ActiveXFiles = @{ Names = @('old.ocx') }
+        $Facts.RemoteAssistanceEnabled = $true
+        $Results = Get-BaselineResults $Facts
+        ForEach ($Id in @('PC-01', 'PC-02', 'PC-15', 'PC-03', 'PC-04', 'PC-05', 'PC-16', 'PC-17', 'PC-18', 'PC-12', 'PC-14', 'PC-19', 'H-07')) {
+            "$Id=$(Get-Status $Results $Id)" | Should Be "$Id=fail"
+        }
+        (@($Results | Where-Object { $_.id -eq 'PC-03' })[0].value).Contains('scan') | Should Be $true
+        (@($Results | Where-Object { $_.id -eq 'PC-01' })[0].value) | Should Be 'maximumPasswordAgeDays=unlimited'
+    }
+
+    It 'applies the password age and screen saver limits at the boundary' {
+        $Facts = New-GoodBaselineFacts
+        $Facts.PasswordPolicy.MaxAgeDays = 90
+        $Facts.ScreenSaver = @{ Active = $true; Secure = $true; Timeout = 600 }
+        $Results = Get-BaselineResults $Facts
+        Get-Status $Results 'PC-01' | Should Be 'pass'
+        Get-Status $Results 'PC-12' | Should Be 'pass'
+        $Facts.PasswordPolicy.MaxAgeDays = 91
+        $Facts.ScreenSaver.Secure = $false
+        $Results = Get-BaselineResults $Facts
+        Get-Status $Results 'PC-01' | Should Be 'fail'
+        Get-Status $Results 'PC-12' | Should Be 'fail'
+    }
+
+    It 'decides multi-boot only from the boot configuration, or from a second Windows installation' {
+        $Facts = New-GoodBaselineFacts
+        $Facts.BootEntryCount = $null
+        Get-Status (Get-BaselineResults $Facts) 'PC-17' | Should Be 'unknown'
+        $Facts.OtherWindowsVolumes = @{ Names = @('D:') }
+        Get-Status (Get-BaselineResults $Facts) 'PC-17' | Should Be 'fail'
+    }
+
+    It 'flags tampered startup, logon and execution settings' {
+        $Facts = New-GoodBaselineFacts
+        $Facts.AppInit = @{ Load = 1; Dlls = @('C:\x.dll') }
+        $Facts.Services = @{ Items = @(@{ Name = 'Updater'; Path = 'C:\Users\kim\AppData\Local\Temp\u.exe' }) }
+        $Facts.ExeAssociation = @{ Extension = 'exefile'; Command = '"%1" %*'; UserExtension = ''; UserCommand = '"C:\x\run.exe" "%1" %*' }
+        $Facts.IfeoDebuggers = @{ Names = @('sethc.exe=cmd.exe') }
+        $Facts.Winlogon = @{ Shell = 'explorer.exe, C:\x\bad.exe'; Userinit = 'C:\Windows\system32\userinit.exe,'; UserShell = '' }
+        $Facts.StartupEntries = @{ Items = @(@{ Name = 'Good'; Command = '"C:\Program Files\App\app.exe"' },
+                @{ Name = 'Loader'; Command = 'wscript.exe "C:\ProgramData\x.vbs"' },
+                @{ Name = 'Dropper'; Command = 'C:\Users\kim\AppData\Local\Temp\d.exe' }) }
+        $Results = Get-BaselineResults $Facts
+        ForEach ($Id in @('H-01', 'H-02', 'H-03', 'H-05', 'H-06', 'H-08')) {
+            "$Id=$(Get-Status $Results $Id)" | Should Be "$Id=fail"
+        }
+        $Startup = [String](@($Results | Where-Object { $_.id -eq 'H-08' })[0].value)
+        $Startup.Contains('Loader') | Should Be $true
+        $Startup.Contains('Dropper') | Should Be $true
+        $Startup.Contains('Good') | Should Be $false
+    }
+
+    It 'leaves unsigned processes for review unless they run from a temporary folder' {
+        $Facts = New-GoodBaselineFacts
+        $Facts.UnsignedProcesses = @{ Checked = 12; Paths = @('C:\Tools\tool.exe') }
+        $Results = Get-BaselineResults $Facts
+        Get-Status $Results 'H-09' | Should Be 'unknown'
+        (@($Results | Where-Object { $_.id -eq 'H-09' })[0].value) | Should Be 'checked=12; unsigned=tool.exe'
+        $Facts.UnsignedProcesses = @{ Checked = 12; Paths = @('C:\Users\kim\AppData\Local\Temp\x.exe') }
+        Get-Status (Get-BaselineResults $Facts) 'H-09' | Should Be 'fail'
+        $Facts.UnsignedProcesses = @{ Checked = 0; Paths = @() }
+        Get-Status (Get-BaselineResults $Facts) 'H-09' | Should Be 'unknown'
+    }
+}
+
+Describe 'Checklist helpers and score' {
+    It 'counts boot menu entries from bcdedit output' {
+        $One = @('Windows Boot Manager', '--------------------', 'identifier              {bootmgr}',
+            'default                 {current}', 'displayorder            {current}', 'timeout                 30')
+        ConvertFrom-IsoBcdOutput -Lines $One | Should Be 1
+        $Two = @('identifier              {bootmgr}', 'displayorder            {current}',
+            '                        {7619dcc9-fafe-11d9-b411-000476eba25f}', 'toolsdisplayorder       {memdiag}')
+        ConvertFrom-IsoBcdOutput -Lines $Two | Should Be 2
+        ConvertFrom-IsoBcdOutput -Lines @('The boot configuration data store could not be opened.', 'Access is denied.') | Should Be $null
+        ConvertFrom-IsoBcdOutput -Lines @() | Should Be $null
+    }
+
+    It 'matches program names by listed text only' {
+        @(Find-IsoMatches -Names @('KakaoTalk', 'Online Tools', 'NATEON Messenger') -Patterns @('kakaotalk', 'NateOn')).Count | Should Be 2
+        @(Find-IsoMatches -Names @('Microsoft Office') -Patterns @('KakaoTalk', '')).Count | Should Be 0
+    }
+
+    It 'shortens long evidence lists' {
+        Join-IsoNames @() | Should Be 'none'
+        Join-IsoNames @('a', 'b') | Should Be 'a, b'
+        Join-IsoNames @('a', 'b', 'c') -Limit 2 | Should Be 'a, b (+1 more)'
+    }
+
+    It 'adds the answered checklist item to the questions' {
+        $Questions = @(Get-IsoQuestions -Catalog $Catalog)
+        $Questions.Count | Should Be (@($Catalog.questions).Count + 1)
+        $Last = $Questions[$Questions.Count - 1]
+        $Last.id | Should Be 'PC-08'
+        ([String]$Last.title).Length | Should BeGreaterThan 10
+    }
+
+    # Keep these cases identical to BaselineTests in server/tests/test_server.py.
+    It 'scores the checklist with weights 10, 8 and 6 and excludes unknown results' {
+        $Failed = @('PC-02', 'PC-03', 'PC-18', 'PC-12', 'PC-14')
+        $Results = @($Catalog.baseline.items | ForEach-Object {
+                $Status = 'pass'
+                If ($Failed -contains $_.id) { $Status = 'fail' }
+                New-IsoResult -Id $_.id -Status $Status
+            })
+        $Score = Get-IsoBaselineScore -Results $Results -Catalog $Catalog
+        $Score.Score | Should Be 83            # 222 of 268 points, as in the source checklist
+        $Score.Fail | Should Be 5
+        ($Results | Where-Object { $_.id -eq 'PC-02' }).status = 'unknown'
+        $Score = Get-IsoBaselineScore -Results $Results -Catalog $Catalog
+        $Score.Score | Should Be 86            # 222 of 258
+        $Score.Unknown | Should Be 1
+        (Get-IsoBaselineScore -Results @() -Catalog $Catalog).Score | Should Be $null
+    }
+
+    It 'keeps checklist results out of the ISO score and derived items out of the shown result' {
+        $Facts = New-GoodBaselineFacts
+        $Facts.Volumes = @{ Items = @(@{ Name = 'E:'; FileSystem = 'FAT32' }) }
+        $Facts.Defender = @{ RealTime = $false; SignatureAgeDays = 0 }
+        $Facts.AvProducts = @(@{ Name = 'X'; Enabled = $false; UpToDate = $true })
+        $Iso = @(Test-IsoFacts -Facts $Facts -Params $Catalog.params -Now $Now)
+        $All = $Iso + @(Test-IsoBaselineFacts -Facts $Facts -Catalog $Catalog -IsoResults $Iso)
+        (Get-IsoScore -Results $All -Catalog $Catalog).Fail | Should Be (Get-IsoScore -Results $Iso -Catalog $Catalog).Fail
+        $Shown = @(Select-IsoShownResults -Results $All -Catalog $Catalog | ForEach-Object { $_.id })
+        ($Shown -contains 'PC-16') | Should Be $true
+        ($Shown -contains 'AV-01') | Should Be $true
+        ($Shown -contains 'PC-10') | Should Be $false
+        $Text = Format-IsoResultText -Results $All -Catalog $Catalog -Strings (Get-IsoStrings -BaseDirectory $ClientRoot)
+        $Item = $Catalog.baseline.items | Where-Object { $_.id -eq 'PC-16' }
+        $Text.Contains([String]$Item.fix) | Should Be $true
+    }
+}

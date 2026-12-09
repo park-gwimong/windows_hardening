@@ -11,6 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SEVERITY_WEIGHT = {"high": 3, "medium": 2, "low": 1}
+BASELINE_TYPES = ("auto", "question", "manual")
+# Security level bands of the vulnerability checklist: (lowest score, label, badge kind).
+BASELINE_LEVELS = ((90, "우수", "good"), (80, "양호", "good"), (70, "보통", "warn"), (60, "미흡", "warn"), (0, "취약", "risk"))
 STATUSES = ("pass", "fail", "unknown")
 MAX_RESULTS = 200
 
@@ -35,6 +38,48 @@ class CatalogItem:
     fix: str
 
 
+@dataclass(frozen=True)
+class BaselineItem:
+    """One item of the vulnerability checklist (PC-xx / H-xx). `why` holds the judgment criteria."""
+    id: str
+    type: str
+    area: str
+    severity: str
+    title: str
+    why: str
+    fix: str
+    sources: tuple[str, ...] = ()
+
+
+class Baseline:
+    """The vulnerability checklist: a second standard scored on its own, next to the ISO items."""
+
+    def __init__(self, data: dict):
+        self.name = str(data.get("name", ""))
+        self.description = str(data.get("description", ""))
+        self.areas: list[str] = [str(area) for area in data.get("areas", [])]
+        self.weights: dict[str, int] = {key: int(value) for key, value in dict(data.get("weights", {})).items()}
+        self.items: dict[str, BaselineItem] = {}
+        for entry in data.get("items", []):
+            item = BaselineItem(
+                id=entry["id"], type=entry.get("type", "auto"), area=entry["area"],
+                severity=entry.get("severity", "medium"), title=entry["title"], why=entry.get("why", ""),
+                fix=entry.get("fix", ""), sources=tuple(entry.get("from", ())),
+            )
+            if item.id in self.items:
+                raise ValueError(f"baseline item {item.id} is defined twice")
+            if item.area not in self.areas:
+                raise ValueError(f"baseline item {item.id}: unknown area {item.area!r}")
+            if item.severity not in self.weights:
+                raise ValueError(f"baseline item {item.id}: bad severity {item.severity!r}")
+            if item.type not in BASELINE_TYPES:
+                raise ValueError(f"baseline item {item.id}: bad type {item.type!r}")
+            self.items[item.id] = item
+
+    def weight(self, check_id: str) -> int:
+        return self.weights[self.items[check_id].severity]
+
+
 class Catalog:
     def __init__(self, data: dict):
         self.version = str(data.get("version", ""))
@@ -55,6 +100,13 @@ class Catalog:
             if item.control not in self.controls:
                 raise ValueError(f"catalog item {item.id}: unknown control {item.control}")
             self.items[item.id] = item
+        self.baseline = Baseline(dict(data.get("baseline", {})))
+        for item in self.baseline.items.values():
+            if item.id in self.items:
+                raise ValueError(f"baseline item {item.id} reuses the id of a check")
+            for source in item.sources:
+                if source not in self.items:
+                    raise ValueError(f"baseline item {item.id}: unknown source check {source}")
 
     @classmethod
     def load(cls, path: Path) -> "Catalog":
@@ -204,12 +256,15 @@ def validate_payload(payload) -> dict:
 def score_results(results: list[dict], catalog: Catalog) -> dict:
     """Weighted score over pass/fail results; unknown results are excluded.
 
+    Results of the vulnerability checklist are scored separately (score_baseline) and skipped here.
     Grade: risk = any high-severity failure or score below 60, warn = any other failure
     (or nothing could be evaluated), good = no failure.
     """
     earned = possible = passed = failed = unknown = 0
     high_fail = False
     for result in results:
+        if result["id"] in catalog.baseline.items:
+            continue
         severity = catalog.severity(result["id"])
         weight = SEVERITY_WEIGHT[severity]
         if result["status"] == "pass":
@@ -232,3 +287,45 @@ def score_results(results: list[dict], catalog: Catalog) -> dict:
     else:
         grade = "good"
     return {"score": score, "grade": grade, "pass_count": passed, "fail_count": failed, "unknown_count": unknown}
+
+
+def _level(earned: int, possible: int) -> int | None:
+    return round(100.0 * earned / possible) if possible else None
+
+
+def baseline_level(score: int | None) -> tuple[str, str]:
+    """(label, badge kind) of a security level; ("-", "none") when nothing could be evaluated."""
+    if score is None:
+        return "-", "none"
+    return next((label, kind) for minimum, label, kind in BASELINE_LEVELS if score >= minimum)
+
+
+def score_baseline(statuses: dict[str, str], baseline: Baseline) -> dict:
+    """Security level of one PC against the vulnerability checklist.
+
+    level = sum(weight of passed items) / sum(weight of passed and failed items) x 100, overall and per area.
+    Items that could not be decided (unknown) or were not reported are left out, like N/A in the checklist.
+    `score` is None when the PC reported no checklist result that could be evaluated.
+    """
+    earned = possible = passed = failed = unknown = 0
+    areas = {area: [0, 0] for area in baseline.areas}
+    for item in baseline.items.values():
+        status = statuses.get(item.id)
+        if status not in ("pass", "fail"):
+            unknown += status == "unknown"
+            continue
+        weight = baseline.weights[item.severity]
+        possible += weight
+        areas[item.area][1] += weight
+        if status == "pass":
+            passed += 1
+            earned += weight
+            areas[item.area][0] += weight
+        else:
+            failed += 1
+    return {
+        "score": _level(earned, possible),
+        "areas": {area: _level(*figures) for area, figures in areas.items()},
+        "pass_count": passed, "fail_count": failed, "unknown_count": unknown,
+        "reported": bool(passed or failed or unknown),
+    }

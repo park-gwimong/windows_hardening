@@ -22,7 +22,8 @@ from isoserver import config as config_module  # noqa: E402
 from isoserver.app import Application, create_server, csv_cell  # noqa: E402
 from isoserver.db import Database  # noqa: E402
 from isoserver.report import build_overview  # noqa: E402
-from isoserver.scoring import Catalog, PayloadError, normalize_inventory, score_results, validate_payload  # noqa: E402
+from isoserver.scoring import (Catalog, PayloadError, baseline_level, normalize_inventory, score_baseline,  # noqa: E402
+                               score_results, validate_payload)
 
 CATALOG_PATH = SERVER_DIR.parent / "catalog" / "checks.json"
 CLIENT_DIR = SERVER_DIR.parent / "client"
@@ -46,9 +47,10 @@ def inventory(free_gigabytes=200, booted_days_ago=2):
 
 
 def payload(device="a1b2c3d4e5f6", submission="11111111-2222-3333-4444-555555555555", fail=(), unknown=(),
-            name="홍길동", department="영업팀", hostname="PC-01", employee="E1001", specs=None):
+            name="홍길동", department="영업팀", hostname="PC-01", employee="E1001", specs=None, baseline=True):
+    """A client document. `baseline=False` imitates a client from before the vulnerability checklist."""
     results = []
-    for check_id in CATALOG.items:
+    for check_id in list(CATALOG.items) + (list(CATALOG.baseline.items) if baseline else []):
         status = "fail" if check_id in fail else "unknown" if check_id in unknown else "pass"
         results.append({"id": check_id, "status": status, "value": f"{check_id}=x"})
     return {
@@ -104,6 +106,84 @@ class CatalogTests(unittest.TestCase):
                 self.assertIn(f"'{item.id}'", script_text, item.id)
         for key in CATALOG.params:
             self.assertIn(f"Params.{key}", script_text, key)
+
+
+class BaselineTests(unittest.TestCase):
+    """The vulnerability checklist (PC-xx / H-xx). Keep the score cases identical to the Pester tests."""
+
+    EXAMPLE_FAILS = ("PC-02", "PC-03", "PC-18", "PC-12", "PC-14")
+
+    def test_checklist_is_complete_and_consistent(self):
+        baseline = CATALOG.baseline
+        expected = [f"PC-{number:02d}" for number in range(1, 20)] + [f"H-{number:02d}" for number in range(1, 10)]
+        self.assertEqual(sorted(baseline.items), sorted(expected))
+        self.assertEqual(baseline.weights, {"high": 10, "medium": 8, "low": 6})
+        self.assertEqual(sum(baseline.weight(check_id) for check_id in baseline.items), 268)
+        self.assertEqual({item.area for item in baseline.items.values()}, set(baseline.areas))
+        raw = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))["baseline"]
+        for entry in raw["items"]:
+            self.assertTrue(entry["title"] and entry["why"] and entry["fix"], entry["id"])
+            self.assertEqual(bool(entry.get("question")), entry["type"] == "question", entry["id"])
+        script_text = (CLIENT_DIR / "Iso27001Check.Core.psm1").read_text()
+        for item in baseline.items.values():
+            # every automatic item is either derived from ISO checks or evaluated by the client itself
+            if item.type == "auto" and not item.sources:
+                self.assertIn(f"$Own['{item.id}']", script_text, item.id)
+        for key in raw["params"]:
+            self.assertIn(f"Limits.{key}", script_text, key)
+
+    def test_rejects_a_broken_checklist(self):
+        raw = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+        for change in ({"area": "없는 영역"}, {"severity": "critical"}, {"type": "guess"}, {"from": ["NOPE-01"]},
+                       {"id": "AV-01"}):
+            data = json.loads(json.dumps(raw))
+            data["baseline"]["items"][0].update(change)
+            with self.assertRaises(ValueError, msg=str(change)):
+                Catalog(data)
+
+    def test_security_level_matches_the_source_checklist(self):
+        statuses = {check_id: "fail" if check_id in self.EXAMPLE_FAILS else "pass" for check_id in CATALOG.baseline.items}
+        summary = score_baseline(statuses, CATALOG.baseline)
+        self.assertEqual(summary["score"], 83)            # 222 of 268 points
+        self.assertEqual((summary["pass_count"], summary["fail_count"], summary["unknown_count"]), (23, 5, 0))
+        self.assertEqual(summary["areas"], {"계정 관리": 64, "서비스 관리": 69, "패치 관리": 100, "보안 관리": 71,
+                                            "해킹 방지": 100})
+        statuses["PC-02"] = "unknown"
+        summary = score_baseline(statuses, CATALOG.baseline)
+        self.assertEqual((summary["score"], summary["unknown_count"]), (86, 1))   # 222 of 258: unknown is left out
+
+    def test_nothing_reported_has_no_level(self):
+        summary = score_baseline({}, CATALOG.baseline)
+        self.assertIsNone(summary["score"])
+        self.assertFalse(summary["reported"])
+        summary = score_baseline({"H-04": "unknown"}, CATALOG.baseline)
+        self.assertIsNone(summary["score"])
+        self.assertTrue(summary["reported"])
+        self.assertEqual([baseline_level(score)[0] for score in (None, 59, 60, 70, 80, 90, 100)],
+                         ["-", "취약", "미흡", "보통", "양호", "우수", "우수"])
+
+    def test_results_from_an_older_client_have_no_checklist_level(self):
+        from isoserver import views
+        with tempfile.TemporaryDirectory() as directory:
+            config, _ = config_module.load_or_create(Path(directory))
+            app = Application(config, Database(Path(directory) / "results.sqlite3"), CATALOG, catalog_path=CATALOG_PATH,
+                              client_dir=CLIENT_DIR)
+            app.accept_submission(payload(baseline=False))
+            overview = build_overview(app.database, CATALOG)
+            device = overview["devices"][0]
+            self.assertIsNone(device["baseline"]["score"])
+            self.assertEqual((overview["baseline"]["device_count"], overview["baseline"]["average"]), (0, None))
+            self.assertIn("결과가 아직 없습니다", views.baseline_page(overview, CATALOG, "csrf"))
+            history = app.database.device_history(device["device_id"])
+            self.assertIn("최신 점검 프로그램으로 다시 점검", views.device_page(device, device["results"], history, CATALOG, "csrf"))
+            self.assertIn("점검한 PC가 아직 없습니다", views.report_page(overview, CATALOG, "csrf"))
+
+    def test_checklist_results_do_not_change_the_iso_score(self):
+        document = validate_payload(payload(fail=("PC-03", "H-01"), unknown=("H-04",)))
+        summary = score_results(document["results"], CATALOG)
+        self.assertEqual((summary["score"], summary["grade"], summary["fail_count"], summary["unknown_count"]),
+                         (100, "good", 0, 0))
+        self.assertEqual(summary["pass_count"], len(CATALOG.items))
 
 
 class ScoringTests(unittest.TestCase):
@@ -336,7 +416,8 @@ class ServerTests(unittest.TestCase):
         status, document = self.submit(payload(fail=("AV-01", "Q-03")))
         self.assertEqual((status, document["status"]), (200, "duplicate"))
         # second PC, sent with a byte order mark, hostile text in user-supplied fields
-        hostile = payload(device="ffff0000aaaa", submission="aaaaaaaa-0000-0000-0000-000000000001", fail=("USB-01",),
+        hostile = payload(device="ffff0000aaaa", submission="aaaaaaaa-0000-0000-0000-000000000001",
+                          fail=("USB-01", "PC-03", "PC-18"), unknown=("H-04",),
                           name="<script>alert(1)</script>", department="=HYPERLINK(\"x\")", hostname="PC-<b>02</b>",
                           employee="E2002", specs={**inventory(free_gigabytes=20, booted_days_ago=40),
                                                    "serialNumber": "<i>SN</i>", "cpuName": "=1+1"})
@@ -348,7 +429,7 @@ class ServerTests(unittest.TestCase):
 
     def test_05_pages_require_login(self):
         for path in ("/", "/devices", "/inventory", "/checks", "/report", "/setup", "/setup/client.zip",
-                     "/export/results.csv", "/export/inventory.csv"):
+                     "/export/results.csv", "/export/inventory.csv", "/baseline", "/baseline/PC-03", "/export/baseline.csv"):
             status, headers, _ = self.request(path)
             self.assertEqual((status, headers["Location"]), (303, "/login"), path)
         self.assertEqual(self.request("/login", method="POST", body=b"user=admin&password=nope")[0], 401)
@@ -363,7 +444,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual([entry["id"] for entry in overview["priorities"]], ["USB-01"])
 
         for path in ("/", "/devices", "/devices?grade=warn", "/inventory", "/checks", "/checks/USB-01", "/report", "/setup",
-                     "/devices/ffff0000aaaa", "/devices/a1b2c3d4e5f6"):
+                     "/devices/ffff0000aaaa", "/devices/a1b2c3d4e5f6", "/baseline", "/baseline/PC-03"):
             status, _, text = self.page(path, cookie)
             self.assertEqual(status, 200, path)
             self.assertNotIn("<script>", text, path)
@@ -383,6 +464,29 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.page("/devices/unknown-device", cookie)[0], 404)
         self.assertEqual(self.page("/checks/NOPE-1", cookie)[0], 404)
 
+        # the vulnerability checklist is reported next to, not inside, the ISO figures
+        self.assertNotIn("PC-03", overview["checks"])
+        self.assertEqual(overview["overall_rate"], 98)       # 1 failure in 2 x 28 ISO results, as before the checklist
+        figures = overview["baseline"]
+        self.assertEqual((figures["device_count"], figures["average"], figures["fail_count"], figures["unknown_count"]),
+                         (2, 97, 2, 1))                       # (100 + 94) / 2; PC-03 and PC-18 fail on one PC
+        self.assertEqual({area["name"]: area["score"] for area in figures["areas"]},
+                         {"계정 관리": 100, "서비스 관리": 84, "패치 관리": 100, "보안 관리": 100, "해킹 방지": 100})   # (100 + 69) / 2
+        hostile = next(device for device in overview["devices"] if device["device_id"] == "ffff0000aaaa")
+        self.assertEqual((hostile["baseline"]["score"], hostile["grade"]), (94, "warn"))
+        _, _, text = self.page("/baseline", cookie)
+        for expected in ("평균 보안수준", "97점", "공유 폴더 제거", "PC-18", "H-09", "해킹 방지", "/export/baseline.csv"):
+            self.assertIn(expected, text)
+        _, _, text = self.page("/baseline/PC-03", cookie)
+        for expected in ("판단 기준", "AutoShareWks", "취약한 PC", "/devices/ffff0000aaaa"):
+            self.assertIn(expected, text)
+        self.assertNotIn("/devices/a1b2c3d4e5f6", text)
+        _, _, text = self.page("/devices/ffff0000aaaa", cookie)
+        for expected in ("Windows PC 취약점 점검 기준", "94점", "확인 필요", "PC-03=x", "서비스 관리 69점"):
+            self.assertIn(expected, text)
+        self.assertIn("6. Windows PC 취약점 점검 기준", self.page("/report", cookie)[2])
+        self.assertEqual(self.page("/baseline/AV-01", cookie)[0], 404)
+
     def test_07_exports(self):
         cookie = self.login()
         status, headers, text = self.page("/export/devices.csv", cookie)
@@ -400,6 +504,13 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(by_employee["E2002"]["CPU"], "'=1+1")
         status, _, text = self.page("/export/results.csv", cookie)
         self.assertEqual(len(text.strip().splitlines()), 1 + 2 * len(CATALOG.items))
+        status, _, text = self.page("/export/baseline.csv", cookie)
+        rows = list(csv.reader(io.StringIO(text)))
+        self.assertEqual(len(rows), 1 + 2 * len(CATALOG.baseline.items))
+        failed = [dict(zip(rows[0], row)) for row in rows[1:] if row[rows[0].index("점검 결과")] == "취약"]
+        self.assertEqual([(row["사번"], row["Code"], row["중요도"], row["가중치"], row["보안수준"]) for row in failed],
+                         [("E2002", "PC-03", "상", "10", "94"), ("E2002", "PC-18", "하", "6", "94")])
+        self.assertEqual(sum(1 for row in rows[1:] if "확인 필요" in row), 1)
 
     def test_08_client_package(self):
         cookie = self.login()

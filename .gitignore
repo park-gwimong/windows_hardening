@@ -16,3 +16,7 @@
 /hardeningkitty_*audit*.htm
 /hardeningkitty_*audit*.csv
 /hardeningkitty_backup_*.csv
+
+# Vulnerability assessment workbooks contain staff names, host names and findings; never commit them.
+/window_PC_*
+/*취약점점검*
